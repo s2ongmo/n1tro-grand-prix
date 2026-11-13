@@ -1,0 +1,10 @@
+# 줄바꿈을 LF 로 고정합니다. 이게 없으면 Windows 에서 클론할 때 git 이 CRLF 로 바꾸고,
+# 그 상태로 도커 빌드에 들어간 lab/db/entrypoint.sh 가 `/bin/sh^M` 로 깨집니다.
+* text=auto eol=lf
+
+# 윈도우 배치 파일만 CRLF 여야 합니다.
+*.bat text eol=crlf
+
+# macOS 더블클릭 런처와 컨테이너 셸 스크립트는 반드시 LF.
+*.command text eol=lf
+*.sh text eol=lf

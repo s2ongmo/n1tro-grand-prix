@@ -1,0 +1,26 @@
+# reset.py 가 판마다 새로 쓰는 비밀값 (flag, 설계 서버 토큰, DB 비밀번호).
+# 절대 커밋하지 않습니다. 형식은 lab/.env.example 을 보세요.
+lab/.env
+
+# 타이밍 타워 기록. 리허설과 행사 참가자 이름이 들어가므로 공유하지 않습니다.
+# 폴더는 server.py 가 실행할 때 알아서 만듭니다.
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# 로그
+*.log
+
+# 에디터와 OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

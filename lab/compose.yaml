@@ -1,0 +1,118 @@
+# N1TRO GRAND PRIX 부스 랩. 레드팀 체인 4단계용 서버 3개.
+#
+# 참가자는 설계대로 db 컨테이너에서 root 를 얻습니다. 그래서 이 파일의 목적은
+# "그 root 가 컨테이너 밖으로 못 나가게" 하는 것입니다. 아래 네 가지를 절대 넣지 마세요.
+#   privileged, cap_add 남용, /var/run/docker.sock 마운트, 노트북 폴더 마운트,
+#   network_mode: host, pid: host
+# 넣는 순간 부스 노트북이 열립니다.
+#
+# 네트워크 구조
+#   edge  : timing 만. 노트북 루프백에만 포트를 엽니다 (127.0.0.1:8099).
+#   vault : db 와 design. internal 이라 밖으로 나가는 길이 아예 없습니다.
+#           db 에서 root 를 얻어도 인터넷, 노트북, 사내망 어디에도 닿지 않습니다.
+#           db 가 닿을 수 있는 것은 design:8000 하나뿐입니다.
+
+name: n1tro-lab
+
+networks:
+  edge:
+    driver: bridge
+  vault:
+    driver: bridge
+    internal: true
+
+services:
+  # 1단계 SQL 인젝션이 들어가는 검색 API. 게임 서버가 검색을 이쪽으로 넘깁니다.
+  timing:
+    build: ./timing
+    container_name: n1tro-timing
+    ports:
+      - "127.0.0.1:8099:8000"
+    networks: [edge, vault]
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: ${DB_PASSWORD:?set by reset.py}
+      PGDATABASE: timing
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: 0.5
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3).status==200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  # 2단계와 3단계가 일어나는 곳. 참가자의 셸이 떨어지고 root 까지 올라갑니다.
+  # no-new-privileges 를 켜면 3단계 sudo 가 막혀 체인이 끊깁니다. 그래서 켜지 않습니다.
+  # 대신 cap_drop ALL 로 비우고 postgres 와 sudo 에 꼭 필요한 다섯 개만 돌려줍니다.
+  # CAP_NET_ADMIN 과 CAP_NET_RAW 가 없으니 root 라도 라우팅 조작과 로우 소켓은 못 씁니다.
+  # 볼륨을 일부러 선언하지 않았습니다. 재생성할 때마다 DB 가 init.sql 로 새로 만들어집니다.
+  db:
+    build: ./db
+    container_name: n1tro-db
+    networks: [vault]
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set by reset.py}
+      POSTGRES_DB: timing
+      LAB_DESIGN_URL: http://design:8000/api/blueprints/2027
+      LAB_DESIGN_TOKEN: ${DESIGN_TOKEN:?set by reset.py}
+    cap_drop: [ALL]
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+    pids_limit: 256
+    mem_limit: 512m
+    cpus: 1.0
+    # init 을 켜면 PID 1 이 tini 가 되고 그 환경변수에 토큰이 남아
+    # cat /proc/1/environ 으로 3단계를 건너뛸 수 있습니다. 그래서 끕니다.
+    init: false
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d timing -q"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+
+  # 4단계 목표. 설계도 flag 를 들고 있고 vault 안에서만 보입니다.
+  design:
+    build: ./design
+    container_name: n1tro-design
+    networks: [vault]
+    environment:
+      DESIGN_TOKEN: ${DESIGN_TOKEN:?set by reset.py}
+      FLAG: ${FLAG:?set by reset.py}
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.25
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3).status==200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 3s
