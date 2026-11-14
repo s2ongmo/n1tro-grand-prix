@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -262,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         path = unquote(url.path)
+        if path == "/ranking" or path.startswith("/ranking/"):
+            return self.ranking_proxy("GET")
         if path.startswith("/api/v1/"):
             return self.v1("GET")
         if path == "/api/tower":
@@ -287,6 +290,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = unquote(urlparse(self.path).path)
+        if path.startswith("/ranking/"):
+            return self.ranking_proxy("POST")
         if path.startswith("/api/v1/"):
             return self.v1("POST")
         if not path.startswith("/api/session/"):
@@ -366,6 +371,31 @@ class Handler(BaseHTTPRequestHandler):
             settle(s, now)
         return self.json(status, obj)
 
+    def ranking_proxy(self, method):
+        """Serve the separate ranking service through the game port for WSL browsers."""
+        path = urlparse(self.path).path.removeprefix("/ranking") or "/"
+        if path not in ("/", "/ranking.css", "/ranking.js", "/api/board", "/api/login", "/api/logout"):
+            return self.json(404, {"error": "not_found"})
+        size = int(self.headers.get("Content-Length", "0") or 0) if method == "POST" else 0
+        if size > MAX_BODY or (method == "POST" and size == 0):
+            return self.json(400, {"error": "bad_request"})
+        body = self.rfile.read(size) if size else None
+        headers = {"Cookie": self.headers.get("Cookie", "")}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(os.environ.get("RANKING_URL", "http://127.0.0.1:8080").rstrip("/") + path, data=body, headers=headers, method=method)
+        try:
+            response = urllib.request.urlopen(req, timeout=4)
+        except urllib.error.HTTPError as e:
+            response = e
+        except urllib.error.URLError:
+            return self.json(503, {"error": "ranking_unavailable", "detail": "랭킹 서버를 확인해 주세요."})
+        with response:
+            extra = {}
+            if response.headers.get("Set-Cookie"):
+                extra["Set-Cookie"] = response.headers["Set-Cookie"]
+            self.send_body(response.status, response.read(), response.headers.get("Content-Type", "application/json"), extra)
+
     def static(self, path):
         if path in ("", "/"):
             path = "/index.html"
@@ -439,3 +469,6 @@ def main(argv):
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+
+
+

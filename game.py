@@ -17,6 +17,7 @@ import time
 import unicodedata
 from collections import deque
 
+import ranking_client
 import lab_link as LAB  # 부스 랩(lab/)과 잇는 계층. 표준 라이브러리만 쓴다.
 
 LAPS = 3
@@ -242,6 +243,7 @@ class Session:
         self.code = driver_code(driver)
         self.cap_s = cap_s
         self.created = time.monotonic()
+        self.rank_recorded = False
         self.go_at = None
         self.cap_at = None
         self.done = False
@@ -747,6 +749,7 @@ class Session:
             raise ApiError(503, "lab_unreachable",
                            "타이밍 백엔드에 닿지 못했습니다. 운영진을 불러 주세요.",
                            {"lab_error": res["lab_error"]})
+        self.record_finish(res, time.monotonic())
         for sid in self.chain.observe(res, now):
             s = LAB.STAGE_BY_ID[sid]
             self._event({"type": "stage", "stage": sid, "tactic": s["tactic"], "title": s["title"],
@@ -773,6 +776,7 @@ class Session:
         if res.get("lab_error"):
             raise ApiError(503, "lab_unreachable", "랩에 닿지 못했습니다. 운영진을 불러 주세요.",
                            {"lab_error": res["lab_error"]})
+        self.record_finish(res, time.monotonic())
         for sid in self.chain.observe(res, now):
             s = LAB.STAGE_BY_ID[sid]
             self._event({"type": "stage", "stage": sid, "tactic": s["tactic"], "title": s["title"],
@@ -781,7 +785,23 @@ class Session:
         return 200, {"cmd": cmd.strip(), "lines": LAB.shell_lines(res),
                      "db_error": res.get("db_error"), "chain": self.chain.board(now)}
 
+    def record_finish(self, res, now):
+        if self.rank_recorded or not self.lab_flag:
+            return
+        # Require the design server's receipt, not an arbitrary FLAG-shaped SQL cell.
+        blob = '\n'.join(str(v) for row in res.get('rows',[]) for v in row if v is not None)
+        try:
+            doc = json.loads(blob)
+            token = self._lab_reset.get('design_token','')
+            want = hmac.new(token.encode(), self.lab_flag.encode(), hashlib.sha256).hexdigest()
+            if token and doc.get('flag') == self.lab_flag and hmac.compare_digest(doc.get('receipt',''),want):
+                ranking_client.record(self.sid,self.driver,now-self.created)
+                self.rank_recorded = True
+        except (ValueError, TypeError, AttributeError):
+            pass
+
     def close(self):
         if self.db is not None:
             self.db.close()
             self.db = None
+
