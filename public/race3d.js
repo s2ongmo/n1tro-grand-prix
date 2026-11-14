@@ -117,7 +117,7 @@
     car: { ...BASE_CAR, drs: 'zones', team: 7 }, compound: 'medium',
     keys: { up: false, down: false, left: false, right: false, boost: false },
     pit: { request: false, state: null, crewT: 0, stopT: 0 },
-    boosting: false, ownedN1tro: 0, inDrsZone: false, slip: 0, lapTrap: 0, lapTampered: false, tamperFlag: false,
+    boosting: false, boostDepleted: false, ownedN1tro: 0, inDrsZone: false, slip: 0, lapTrap: 0, lapTampered: false, tamperFlag: false,
     sectorFlags: [false, false], crossedStart: false, sectorTimes: [], lastLapMs: null, bestLapMs: null,
     ai: [], me: null, listeners: [], finishedAt: null,
   };
@@ -183,6 +183,8 @@
     R.lightsMs = ready.lights_ms;
     R.lightsT = 0;
     R.raceTime = 0;
+    R.boosting = false;
+    R.boostDepleted = false;
     R.applyCar(ready.car);
     R.applyShop({ wallet: ready.wallet, owned: ready.owned });
     const slot = ready.me.grid;
@@ -338,9 +340,14 @@
     R.steerIn += clamp(steerT - R.steerIn, -rate * dt, rate * dt);
 
     // ERS 부스트
-    R.boosting = !auto && k.boost && ers > 0.5 && throttle && R.phase === 'race';
-    if (R.boosting) ers -= (n1tro ? 14 : 22) * dt;
-    else ers += (brake ? 16 : throttle ? 1.5 : 4) * (n1tro ? 1.6 : 1) * dt;
+    // 배터리가 바닥나면 키를 놓을 때까지 다시 켜지 않는다. 낮은 충전량에서
+    // 부스트가 프레임마다 켜졌다 꺼지는 현상을 막는다.
+    if (!k.boost) R.boostDepleted = false;
+    R.boosting = !auto && k.boost && !R.boostDepleted && ers > 0.5 && throttle && R.phase === 'race';
+    if (R.boosting) {
+      ers -= (n1tro ? 14 : 22) * dt;
+      if (ers <= 0.5) { ers = 0; R.boosting = false; R.boostDepleted = true; }
+    } else ers += (brake ? 16 : throttle ? 1.5 : 4) * (n1tro ? 1.6 : 1) * dt;
     mem.set('ers', clamp(ers, 0, 100));
 
     // 힘

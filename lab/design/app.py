@@ -7,6 +7,8 @@
 실무에서도 사내 서비스가 서로를 무조건 신뢰해서 이런 일이 생깁니다.
 """
 
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -26,6 +28,7 @@ BLUEPRINT = {
     },
     "aero": {"drag_cd": 0.72, "downforce_n_at_250kmh": 19400},
     "flag": FLAG,
+    "receipt": hmac.new(TOKEN.encode(), FLAG.encode(), hashlib.sha256).hexdigest(),
 }
 
 
@@ -95,3 +98,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
