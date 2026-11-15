@@ -17,12 +17,13 @@
         <div class="brandline"><img src="/logo.svg" alt=""><span>N1TRO</span><b>GRAND PRIX</b></div>
         <p class="season">2026 시즌 · 라운드 11 · N1TRO 서킷 2.57 km</p>
         <form id="entry" autocomplete="off">
-          <label for="driver">드라이버 이름</label>
+          <label for="driver">드라이버 이름 (별명)</label>
           <div class="entryrow">
-            <input id="driver" maxlength="14" placeholder="이름을 입력하세요" required>
+            <input id="driver" maxlength="14" placeholder="별명을 입력하세요 (실명 금지)" required>
             <button type="submit" class="cta">레이스 시작</button>
           </div>
         </form>
+        <p class="tiny">입력한 이름은 부스 모니터 순위표에 표시되고 행사가 끝나면 지웁니다.</p>
         <p class="tiny">키보드로 운전합니다 · ↑ 가속 · ↓ 브레이크 · ← → 조향</p>
       </div>
     </section>
@@ -30,31 +31,34 @@
     <section id="brief" class="screen" hidden>
       <div class="brief-card">
         <header>
-          <span class="tag">모의 침투 의뢰서</span>
-          <h2>N1TRO 모터스포츠</h2>
-          <p><b id="briefname"></b> · 레이스 주말 타이밍 인프라 · 제한 시간 <b id="briefcap">10분</b></p>
+          <span class="tag">레이스 브리핑</span>
+          <h2>N1TRO 그랑프리 · 라운드 11</h2>
+          <p><b id="briefname"></b> · N1TRO 서킷 2.57 km · 3랩 결승 · 제한 시간 <b id="briefcap">10분</b></p>
         </header>
         <div class="brief-grid">
           <canvas id="briefmap" width="340" height="300"></canvas>
           <div class="brief-text">
-            <h3>목표</h3>
+            <h3>이번 주말</h3>
             <ul>
-              <li id="briefgoal">사내 설계 서버에 있는 2027 비공개 차량 설계도를 꺼내 오세요.</li>
+              <li>봇 9대와 3랩 결승입니다. 체커기가 내려오거나 시간이 끝나면 결과가 나옵니다.</li>
+              <li>헤어핀, 시케인, S자, 고저차. DRS 구간이 두 곳 있습니다.</li>
             </ul>
-            <h3>범위</h3>
-            <ul id="briefscope"></ul>
-            <h3>진행 방법</h3>
-            <ul id="briefrules"></ul>
+            <h3>차</h3>
+            <ul>
+              <li>타이어는 소프트 / 미디엄 / 하드. 피트 제한 속도는 80 km/h 입니다.</li>
+              <li>브레이크로 ERS 를 충전하고 부스트로 씁니다. 슬립스트림도 걸립니다.</li>
+              <li>차고에서 윙 세팅을, 상점에서 타이어와 부품을 삽니다.</li>
+            </ul>
             <h3>조작</h3>
             <ul class="keylist">
-              <li><kbd>Esc</kbd> 메뉴 (의뢰 진행 · 라이브 타이밍 · 무전 · 차고 · 상점) <b>여기가 입구입니다</b></li>
               <li><kbd>↑</kbd> 가속 <kbd>↓</kbd> 브레이크 <kbd>←</kbd><kbd>→</kbd> 조향 <kbd>Space</kbd> DRS</li>
               <li><kbd>Shift</kbd> ERS 부스트 · <kbd>P</kbd> 피트 인 · <kbd>R</kbd> 복귀 · <kbd>C</kbd> 카메라</li>
+              <li><kbd>Esc</kbd> 메뉴 (라이브 타이밍 · 팀 무전 · 레이스 컨트롤 · 차고 · 상점)</li>
             </ul>
           </div>
         </div>
-        <button id="ready" type="button" class="cta">계약 시작 · Enter</button>
-        <p class="tiny">누르면 제한 시간이 시작됩니다. 달리면서 해킹하세요. 레이스 중에 <kbd>Esc</kbd> 를 누르면 메뉴가 열리고, 거기 의뢰 진행에 4단계 진행판이 있습니다.</p>
+        <button id="ready" type="button" class="cta">그리드로 · Enter</button>
+        <p class="tiny">누르면 빨간불이 켜지고 제한 시간이 시작됩니다. 레이스 중에 <kbd>Esc</kbd> 를 누르면 피트월 메뉴가 열립니다.</p>
       </div>
     </section>
 

@@ -28,6 +28,12 @@ F1_POINTS = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1]
 FORGED_LAP_MS = 45_000  # 해킹 세팅을 최대로 하고 실수 없이 달려도 50.5초. 그보다 한참 빠르면 위조다
 IDEAL_LAP_MS = 54_120  # 기본 세팅 차로 실수 없이 달렸을 때의 랩타임 (race3d.js 물리로 잰 값)
 CHAMPION_BEST_MS = 52_407  # 기본 차로는 완벽하게 달려도 못 넘는 기록 (이상 랩 54.1초)
+# 정직한 랩의 하한 (완주 랭킹). V1 위조 판정(FORGED_LAP_MS)과 일부러 다른 값이다. 둘을 같은
+# 상수로 쓰면 45.000 ~ 52.406 구간이 "위조 아님 + 보드 적격" 이 되어 보드가 한 줄로 털린다.
+CLEAN_FLOOR_MS = CHAMPION_BEST_MS
+# 이 과제를 푼 판의 랩은 완주 랭킹에 넣지 않는다. 랩타임 위조, 엔진·DRS 조작, 크레딧 복사로 산 부품.
+RACE_TAINT = frozenset({"V1", "V3", "V4"})
+LAP_WALL_SLACK_MS = 1_500  # 요청 왕복과 화면 갱신 지연 여유
 RATE_WINDOW_S = 2.0
 RATE_MAX = 40
 
@@ -235,7 +241,7 @@ def _authorizer(action, arg1, arg2, _db, _src):
 
 
 class Session:
-    def __init__(self, driver, cap_s):
+    def __init__(self, driver, cap_s, reset_lab=True):
         self.sid = secrets.token_hex(8)
         self.secret = secrets.token_urlsafe(24)
         self.driver = driver
@@ -258,7 +264,9 @@ class Session:
         self.wallet = START_WALLET
         self.owned = {"tyre_soft": 0, "tyre_medium": 0, "tyre_hard": 1, "n1tro": 0}
         self.laps = {}
-        self.best_clean_ms = None  # 서킷 레코드 후보: 해킹 흔적이 없는 랩 중 가장 빠른 것
+        self.best_clean_ms = None  # 해킹 흔적이 없는 랩 중 가장 빠른 것
+        self.honest_laps = {}      # 랩 번호 -> 정직하게 달린 랩타임. 세 랩이 다 있어야 완주 기록이 된다
+        self._lap_wall_at = None   # 직전 랩 기록이 들어온 실제 시각. 랩타임 위조를 거를 때 쓴다
         self.trap_kmh = 0          # 스피드 트랩 최고 속도 (화면이 잰 값, 해킹 허용 부문)
         self.penalties = {}
         self.dsq = set()
@@ -269,17 +277,27 @@ class Session:
         # 참가자가 브리핑을 읽는 동안 끝나서, 준비 완료는 기다림 없이 출발한다.
         self.chain = None
         self.lab_flag = ""
+        self.lab_token = ""
         self.lab_error = None
+        self.lab_down_since = None  # 랩이 끊긴 시각. 그동안 단계 시계를 멈춘다
         self._lab_reset = {}
+        # 설계도(flag) 회수 시각. 빨간불이 꺼진 순간부터 잰 밀리초다. 타워의 플래그 제출 랭킹.
+        self.flag_ms = None
+        self.flag_via = None   # "lab" (응답에서 자동 판정) 또는 "submit" (직접 제출)
+        self.flag_tries = 0
+        # 봇 9대는 랩과 아무 상관이 없다. 배경 스레드에서 만들면 랩 초기화가 90초를 넘겼을 때
+        # ready() 가 self.ai 를 읽다가 터지고, 그 세션이 영구히 409 로 굳는다.
+        self.ai = self._make_ai()
+        # 다른 사람이 달리는 중이면 랩을 다시 만들지 않는다. 만들면 그 사람의 체인이 끊긴다.
+        self._reset_lab = reset_lab
         self._lab_thread = threading.Thread(target=self._reset_lab_bg, daemon=True)
         self._lab_thread.start()
 
     def _reset_lab_bg(self):
         try:
-            self._lab_reset = LAB.reset_lab()
+            self._lab_reset = LAB.reset_lab(reuse=not self._reset_lab)
         except Exception as e:  # 랩이 없어도 게임 자체는 돌아야 한다
             self._lab_reset = {"ok": False, "error": "reset_crashed", "detail": str(e)[:200]}
-        self.ai = self._make_ai()
         self._rc("그린 플래그. 레이스 시작")
         self._rc("DRS 구간에서는 Space 로 DRS 를 열 수 있습니다")
 
@@ -336,6 +354,29 @@ class Session:
                      "cwe": v["cwe"], "lesson": v["lesson"], "impact": v["impact"], "severity": v["severity"],
                      "worth": v["points"], "at_ms": at, "points": self.points()})
 
+    def _stage_events(self, sids, now, via="lab"):
+        """새로 통과한 체인 단계를 이벤트로 남긴다. 4단계면 회수 시각도 함께 찍는다."""
+        for sid in sids:
+            s = LAB.STAGE_BY_ID[sid]
+            self._event({"type": "stage", "stage": sid, "tactic": s["tactic"], "title": s["title"],
+                         "cwe": s["cwe"], "worth": s["points"], "impact": s["impact"],
+                         "at_ms": self.elapsed_ms(now), "points": self.points()})
+            if sid == "S4":
+                self._note_flag(now, via)
+
+    def _note_flag(self, now, via):
+        """설계도 회수 시각을 딱 한 번 남긴다.
+
+        시계를 세우는 순간은 둘 중 먼저 오는 쪽이다. 랩 응답에 그 판 설계도 문자열이
+        나타난 순간(자동 판정), 또는 참가자가 그 문자열을 직접 제출한 순간. 자동 판정이
+        늘 더 이르므로 제출 폼을 못 찾은 사람이 손해 보지 않는다.
+        """
+        if self.flag_ms is not None or self.done:
+            return
+        self.flag_ms = self.elapsed_ms(now)
+        self.flag_via = via
+        self._event({"type": "flag", "at_ms": self.flag_ms, "via": via, "points": self.points()})
+
     def vuln_points(self):
         return sum(VULN_BY_ID[v]["points"] for v in self.found)
 
@@ -363,31 +404,46 @@ class Session:
 
     def ready(self, now):
         if self.go_at is not None:
-            raise ApiError(409, "already_started", "이미 출발했어요.")
+            # 새로고침하고 돌아온 참가자다. 시계도 체인도 그대로 두고 지금 상태만 돌려준다.
+            # 예전에는 409 였는데, 그러면 F5 한 번에 판을 영영 못 돌아왔다.
+            if self.done:
+                raise ApiError(410, "session_over", "레이스가 끝났어요. 결과 화면을 확인하세요.")
+            return self._ready_payload(now, lights_s=0.0, resumed=True)
         # 배경에서 돌던 랩 초기화를 받는다. 보통 이미 끝나 있다.
         self._lab_thread.join(timeout=LAB.RESET_WAIT_S)
         reset = self._lab_reset or {"ok": False, "error": "reset_timeout"}
         if reset.get("ok"):
             self.lab_flag = reset.get("flag", "")
+            self.lab_token = reset.get("design_token", "")
             self.lab_error = None
+            self.lab_down_since = None
         else:
             self.lab_flag = ""
+            self.lab_token = ""
             self.lab_error = reset.get("error") or "lab_reset_failed"
         lights_s = 3.6 + self.rng.uniform(0.5, 1.3)
         self.go_at = now + lights_s
+        if self.lab_error:
+            # 랩 없이 출발한다. 보너스 과제는 그대로 되고, 단계 시계는 랩이 돌아올 때까지 멈춘다.
+            self.lab_down_since = self.go_at
         self.cap_at = self.go_at + self.cap_s
         # 힌트 시계는 빨간불이 꺼지는 순간부터 돈다. 준비 화면에서 새지 않게 go_at 기준.
-        self.chain = LAB.ChainState(flag=self.lab_flag, now=self.go_at)
+        self.chain = LAB.ChainState(flag=self.lab_flag, now=self.go_at, token=self.lab_token)
         self.token = jwt_make(self.jwt_key, {"sub": self.driver, "team": ME_TEAM, "car": ME_CAR, "role": "driver",
                                              "iat": int(time.time())})
+        return self._ready_payload(now, lights_s)
+
+    def _ready_payload(self, now, lights_s, resumed=False):
         me = TEAM_BY_ID[ME_TEAM]
-        return {"lights_ms": int(lights_s * 1000), "token": self.token, "laps": LAPS, "cap_ms": int(self.cap_s * 1000),
+        left = self.cap_s if not resumed else max(0.0, self.cap_at - now)
+        return {"lights_ms": int(lights_s * 1000), "token": self.token, "laps": LAPS,
+                "cap_ms": int(left * 1000), "resumed": resumed,
                 "me": {"team": ME_TEAM, "car": ME_CAR, "name": me[1], "driver": self.driver, "code": self.code,
                        "color": me[5], "accent": me[6], "grid": len(self.ai) + 1},
                 "ai": [{k: r[k] for k in ("team", "name", "car", "driver", "code", "color", "accent", "laps", "grid")}
                        for r in self.ai],
                 "car": dict(self.car), "wallet": self.wallet, "owned": dict(self.owned), "vulns": self.public_vulns(),
-                "chain": self.chain.board(self.go_at), "lab_error": self.lab_error}
+                "chain": self.chain.board(now if resumed else self.go_at), "lab_error": self.lab_error}
 
     def check_cap(self, now):
         if self.go_at is not None and not self.done and now >= self.cap_at:
@@ -402,11 +458,19 @@ class Session:
                "events": [e for e in self.events if e["seq"] > since]}
         # 레드팀 체인. 게임 화면이 이걸 1.5초마다 가져가므로 힌트 시계도 여기서 돈다.
         if self.chain is not None and self.go_at is not None and now >= self.go_at:
-            for sid, level, text in (self.chain.tick(now) if not self.done else []):
-                self._event({"type": "hint", "stage": sid, "level": level, "text": text})
+            # 랩이 끊겨 있는 동안은 단계 시계를 멈춘다. 참가자가 아무것도 못 하는 시간에
+            # 힌트가 저절로 열려 점수만 깎이던 문제를 막는다.
+            if self.lab_down_since is not None and not self.done:
+                self.chain.shift(now - self.lab_down_since)
+                self.lab_down_since = now
+            # 힌트 자동 공개는 꺼 두었다. 화면이 힌트를 띄우지 않기로 했으므로 시계만 돌면
+            # 참가자가 보지도 못한 힌트로 20점씩 깎이기만 한다. 단계별 힌트 문구는
+            # lab_link.HINTS 에 남아 있지만 아무것도 열지 않으므로 지금은 어느 응답에도
+            # 실리지 않는다 (chain_hints 는 늘 빈 목록). 패킷의 단서는 briefing 과 chain 이다.
             out["chain"] = self.chain.board(now)
             out["chain_hints"] = self.chain.open_hints()
             out["lab_error"] = self.lab_error
+            out["flag"] = {"at_ms": self.flag_ms, "via": self.flag_via, "tries": self.flag_tries}
             if self.done:
                 out["chain_debrief"] = self.chain.debrief()
         if self.done:
@@ -459,13 +523,29 @@ class Session:
                   "severity": v["severity"], "worth": v["points"], "impact": v["impact"], "lesson": v["lesson"],
                   "how": v["how"], "found": v["id"] in self.found, "at_ms": self.found.get(v["id"])} for v in VULNS]
         self.done = True
+        # 완주 랭킹 기록. 세 랩을 다 돌았고, 세 랩 모두 정직한 랩이고, 차를 해킹하지 않은 판만.
+        # 랩타임 합이므로 메뉴를 연 동안(레이스가 멈춘 시간)은 들어가지 않는다.
+        finish_ms = None
+        if finished and not (RACE_TAINT & set(self.found)) and all(
+                self.honest_laps.get(n) == self.laps.get(n) for n in range(1, LAPS + 1)):
+            finish_ms = sum(self.honest_laps[n] for n in range(1, LAPS + 1))
+        # 해킹 점수는 보너스 과제와 레드팀 체인을 함께 센다. 결과 화면의 점수 칸에 쓴다.
+        chain_done = len(self.chain.found) if self.chain is not None else 0
+        chain_last_ms = None
+        if self.chain is not None and self.chain.found:
+            chain_last_ms = max(0, int((max(self.chain.found.values()) - self.go_at) * 1000))
+        hack_times = [t for t in (max(self.found.values()) if self.found else None, chain_last_ms) if t is not None]
         self.result = {"reason": reason, "driver": self.driver, "found": sorted(self.found), "race_pos": me["pos"],
                        "finished": finished, "laps": me["laps"], "race_points": race_points,
                        "vuln_points": self.vuln_points(), "hint_points": -HINT_COST * len(self.hints),
                        "points": self.points(race_points), "best_ms": best,
                        "clean_ms": self.best_clean_ms, "trap_kmh": self.trap_kmh,
-                       "hack_points": self.vuln_points() - HINT_COST * len(self.hints),
-                       "hack_time_ms": max(self.found.values()) if self.found else None,
+                       "chain_done": chain_done, "chain_points": self.chain_points(),
+                       "hack_points": max(0, self.vuln_points() + self.chain_points()
+                                          - HINT_COST * len(self.hints)),
+                       "hack_time_ms": max(hack_times) if hack_times else None,
+                       "flag_ms": self.flag_ms, "flag_via": self.flag_via, "flag_tries": self.flag_tries,
+                       "finish_ms": finish_ms,
                        "time_ms": max(0, int((t_end - self.go_at) * 1000)), "classification": rows, "recap": recap}
         self.result["points"] = max(0, self.result["points"])
         return self.result
@@ -490,6 +570,8 @@ class Session:
         # 레드팀 체인. 셸 탭은 2단계를 통과한 뒤에만 열린다. 토큰은 필요 없다.
         if route == "chain/shell" and method == "POST":
             return self.shell(body, now)
+        if route == "chain/flag" and method == "POST":
+            return self.submit_flag(body, now)
         if route == "chain/board" and method == "GET":
             if self.chain is None:
                 raise ApiError(409, "not_started", "준비 완료를 눌러 주세요.")
@@ -651,7 +733,19 @@ class Session:
         if lap_ms < FORGED_LAP_MS:
             self.award("V1", now)
         self.trap_kmh = max(self.trap_kmh, round(float(trap), 1))
-        honest = clean and lap_ms >= FORGED_LAP_MS and not ({"V1", "V3", "V4"} & set(self.found))
+        # 완주 랭킹은 "해킹 없이 달린 레이스" 부문이라 V1 과 다른 잣대로 거른다. V1 임계값을
+        # 그대로 쓰면 45.000 초처럼 위조 판정에 안 걸리면서 보드 1위가 되는 구간이 열린다.
+        # 조건 셋. (1) 사람이 낼 수 있는 하한보다 느릴 것. (2) 실제로 흐른 시간보다 빠르다고
+        # 우기지 말 것. 메뉴나 일시정지로 실제 시간이 더 흐른 것은 통과시킨다. (3) 화면이
+        # 그 랩에서 메모리 조작을 감지하지 않았을 것 (clean).
+        wall_ms = max(0, int((now - (self._lap_wall_at or self.go_at)) * 1000))
+        self._lap_wall_at = now
+        plausible = lap_ms >= CLEAN_FLOOR_MS and lap_ms <= wall_ms + LAP_WALL_SLACK_MS
+        honest = clean and plausible and not (RACE_TAINT & set(self.found))
+        if honest:
+            self.honest_laps[lap] = lap_ms
+        else:
+            self.honest_laps.pop(lap, None)  # 같은 랩을 위조값으로 다시 보내면 정직한 기록도 잃는다
         if honest and (self.best_clean_ms is None or lap_ms < self.best_clean_ms):
             self.best_clean_ms = lap_ms
         best = min(self.laps.values())
@@ -744,14 +838,15 @@ class Session:
             raise ApiError(409, "not_started", "준비 완료를 눌러 주세요.")
         res = LAB.search(q)
         if res.get("lab_error"):
+            self.lab_error = res["lab_error"]
+            if self.lab_down_since is None:
+                self.lab_down_since = now
             raise ApiError(503, "lab_unreachable",
                            "타이밍 백엔드에 닿지 못했습니다. 운영진을 불러 주세요.",
                            {"lab_error": res["lab_error"]})
-        for sid in self.chain.observe(res, now):
-            s = LAB.STAGE_BY_ID[sid]
-            self._event({"type": "stage", "stage": sid, "tactic": s["tactic"], "title": s["title"],
-                         "cwe": s["cwe"], "worth": s["points"], "impact": s["impact"],
-                         "at_ms": self.elapsed_ms(now), "points": self.points()})
+        self.lab_error = None
+        self.lab_down_since = None
+        self._stage_events(self.chain.observe(res, now, query=q), now)
         rows = res.get("rows") or []
         return 200, {"columns": res.get("columns") or [], "rows": rows, "count": len(rows),
                      "query": res.get("query"), "db_error": res.get("db_error"),
@@ -771,15 +866,49 @@ class Session:
             raise ApiError(409, "shell_locked", "2단계를 먼저 통과해야 셸이 열립니다.")
         res = LAB.search(LAB.shell_payload(cmd.strip()))
         if res.get("lab_error"):
+            self.lab_error = res["lab_error"]
+            if self.lab_down_since is None:
+                self.lab_down_since = now
             raise ApiError(503, "lab_unreachable", "랩에 닿지 못했습니다. 운영진을 불러 주세요.",
                            {"lab_error": res["lab_error"]})
-        for sid in self.chain.observe(res, now):
-            s = LAB.STAGE_BY_ID[sid]
-            self._event({"type": "stage", "stage": sid, "tactic": s["tactic"], "title": s["title"],
-                         "cwe": s["cwe"], "worth": s["points"], "impact": s["impact"],
-                         "at_ms": self.elapsed_ms(now), "points": self.points()})
+        self.lab_error = None
+        self.lab_down_since = None
+        self._stage_events(self.chain.observe(res, now, query=cmd), now)
         return 200, {"cmd": cmd.strip(), "lines": LAB.shell_lines(res),
                      "db_error": res.get("db_error"), "chain": self.chain.board(now)}
+
+    def submit_flag(self, body, now):
+        """설계도(flag) 제출. 맞으면 4단계를 인정하고 회수 시각을 남긴다.
+
+        자동 판정이 놓치는 경로(파일로 받아 두기, 다른 포맷으로 출력하기 등)로 꺼낸 사람을
+        위한 입구다.
+
+        주의 (미해결, TODO.md 의 W1): flag 는 lab/reset.py 의 고정값이라 판마다 바뀌지 않는다.
+        그래서 지금은 아무 단계도 안 푼 사람이 들어서 아는 flag 를 출발 직후 보내도 4단계와
+        1000점, 플래그 제출 랭킹 1위가 된다 (2026-11-15 실측). 같은 판에서 3단계를 통과했을
+        때만 받도록 고쳐야 한다.
+        """
+        if self.chain is None:
+            raise ApiError(409, "not_started", "준비 완료를 눌러 주세요.")
+        raw = body.get("flag") if isinstance(body, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            raise ApiError(400, "bad_flag", 'flag 에 설계도 문자열을 담아 보내 주세요. {"flag": "TEAM_N1TRO{...}"}')
+        guess = raw.strip()
+        if len(guess) > 300:
+            raise ApiError(400, "bad_flag", "설계도 문자열은 300자 이하입니다.")
+        want = self.lab_flag or ""
+        if not want:
+            raise ApiError(409, "no_flag", "이 판은 타이밍 백엔드 없이 출발해서 제출을 받을 수 없어요. 운영진을 불러 주세요.")
+        self.flag_tries += 1
+        if not hmac.compare_digest(guess.encode("utf-8"), want.encode("utf-8")):
+            return 200, {"accepted": False, "tries": self.flag_tries,
+                         "detail": "그 문자열이 아닙니다. 사내 설계 서버가 내려 준 값을 그대로 보내세요.",
+                         "chain": self.chain.board(now)}
+        first = self.flag_ms is None
+        self._stage_events(self.chain.credit("S4", now), now, via="submit")
+        self._note_flag(now, "submit")  # 자동 판정이 먼저 찍었으면 그 시각을 그대로 둔다
+        return 200, {"accepted": True, "first": first, "flag_ms": self.flag_ms, "via": self.flag_via,
+                     "tries": self.flag_tries, "points": self.points(), "chain": self.chain.board(now)}
 
     def close(self):
         if self.db is not None:

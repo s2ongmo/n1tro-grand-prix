@@ -53,9 +53,12 @@ HEADERS = {
 
 BOARDS = {
     # 부문: (기록에 들어갈 조건, 드라이버별 최고 기록을 고르는 정렬 키)
-    "circuit": (lambda r: r.get("clean_ms"), lambda r: (r["clean_ms"], r["time_ms"])),
-    "hack": (lambda r: r.get("found"), lambda r: (-r["hack_points"], r.get("hack_time_ms") or 0)),
-    "trap": (lambda r: r.get("trap_kmh"), lambda r: (-r["trap_kmh"], r["time_ms"])),
+    # 랭킹 화면은 두 부문뿐이다. 해킹 트랙과 레이스 트랙.
+    # 0 도 기록이므로 참 거짓이 아니라 None 여부로 거른다.
+    # 1. 플래그 제출 랭킹: 빨간불이 꺼진 뒤 설계도(flag)를 꺼내기까지 걸린 시간.
+    "flag": (lambda r: r.get("flag_ms") is not None, lambda r: (r["flag_ms"],)),
+    # 2. 완주 랭킹: 해킹 없이 3랩을 완주한 총 시간 (game.py finish 의 finish_ms).
+    "finish": (lambda r: r.get("finish_ms") is not None, lambda r: (r["finish_ms"],)),
 }
 
 
@@ -113,9 +116,7 @@ class Tower:
         with self.lock:
             boards = {name: [dict(r) for r in self._board(name)[:n]] for name in BOARDS}
             drivers = len({r["driver"] for r in self.records})
-        return {"boards": boards, "count": drivers, "now": time.strftime("%H:%M:%S"),
-                "vulns": [{"id": v["id"], "area": v["area"], "severity": v["severity"], "points": v["points"]}
-                          for v in game.VULNS]}
+        return {"boards": boards, "count": drivers, "now": time.strftime("%H:%M:%S")}
 
     def reset(self):
         with self.lock:
@@ -139,11 +140,13 @@ def settle(s, now):
     s.done_at = now
     r = s.result
     ranks = None
-    if r["found"] or r["laps"] > 0:
+    # 체인만 풀고 한 바퀴도 못 돈 참가자도 기록한다. 해킹 예산이 7분 30초라 드문 경우가 아니다.
+    if r["found"] or r["laps"] > 0 or r.get("chain_done"):
         rec = {"driver": s.driver, "points": r["points"], "found": r["found"], "race_pos": r["race_pos"],
                "finished": r["finished"], "best_ms": r["best_ms"], "clean_ms": r["clean_ms"], "trap_kmh": r["trap_kmh"],
                "hack_points": r["hack_points"], "hack_time_ms": r["hack_time_ms"], "time_ms": r["time_ms"],
-               "at": time.strftime("%H:%M")}
+               "chain_done": r.get("chain_done", 0), "flag_ms": r.get("flag_ms"),
+               "finish_ms": r.get("finish_ms"), "at": time.strftime("%H:%M")}
         ranks = TOWER.add(rec)
     r["ranks"] = ranks
 
@@ -167,11 +170,20 @@ def new_session(driver):
     name = clean_driver(driver)
     if name is None:
         raise ApiError(400, "bad_driver", "드라이버 이름은 1~14자로 적어 주세요.")
-    s = Session(name, CAP_S)
     with LOCK:
         purge(time.monotonic())
+        # 랩은 하나뿐이라 새 판마다 재생성하면 달리던 사람의 체인이 끊긴다. 그래서 막는 것은
+        # 새 참가자가 아니라 재생성 쪽이다. 이미 달리는 판이 있으면 지금 떠 있는 랩을 같이 쓴다.
+        busy = any(s.go_at is not None and not s.done for s in SESSIONS.values())
         if len(SESSIONS) >= MAX_SESSIONS:
-            raise ApiError(503, "busy", "동시에 달리는 차가 너무 많아요. 잠시 뒤에 다시 출발하세요.")
+            # 브리핑만 보고 떠난 세션은 20분을 버틴다. 그것들이 풀을 막으면 출발 자체가 막히므로
+            # 503 을 내기 전에 가장 오래된 미출발 세션부터 밀어낸다.
+            idle = sorted((x for x in SESSIONS.values() if x.go_at is None), key=lambda x: x.created)
+            if idle:
+                SESSIONS.pop(idle[0].sid, None)
+            else:
+                raise ApiError(503, "busy", "동시에 달리는 차가 너무 많아요. 잠시 뒤에 다시 출발하세요.")
+        s = Session(name, CAP_S, reset_lab=not busy)
         SESSIONS[s.sid] = s
     return s
 
@@ -266,6 +278,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.v1("GET")
         if path == "/api/tower":
             return self.json(200, TOWER.payload())
+        if path == "/api/health":
+            # 운영자용. 부스에서 "랩이 살아 있나" 를 한 번에 본다. 참가자 화면은 쓰지 않는다.
+            live = [s for s in SESSIONS.values() if s.go_at is not None and not s.done]
+            return self.json(200, {"ok": True, "lab": game.LAB.lab_health(),
+                                   "racing": len(live), "sessions": len(SESSIONS),
+                                   "driver": live[0].driver if live else None})
         if path == "/api/session/state":
             s = self.session()
             if s is None:
@@ -300,6 +318,12 @@ class Handler(BaseHTTPRequestHandler):
         body = body or {}
         try:
             if path == "/api/session/start":
+                # 새로고침한 참가자는 자기 판으로 돌아온다. 새 판을 만들어 주면 10분 시계와
+                # 힌트 감점이 공짜로 초기화되고, 랩도 한 번 더 재생성된다.
+                live = self.session()
+                if live is not None and live.go_at is not None and not live.done:
+                    return self.json(200, {"driver": live.driver, "briefing": live.briefing(),
+                                           "resumed": True})
                 s = new_session(body.get("driver"))
                 cookie = f"{COOKIE}={s.sid}.{s.secret}; Path=/; HttpOnly; SameSite=Strict"
                 return self.json(200, {"driver": s.driver, "briefing": s.briefing()}, {"Set-Cookie": cookie})

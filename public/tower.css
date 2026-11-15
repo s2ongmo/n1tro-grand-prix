@@ -11,23 +11,19 @@ body { background-image: radial-gradient(1200px 600px at 80% -10%, #2b1407, tran
 h1 { margin: 0; font-size: 24px; color: var(--muted); font-weight: 700; }
 .meta { margin-left: auto; text-align: right; display: grid; color: var(--muted); }
 .meta b { font: 900 30px var(--num); color: var(--ink); }
-.boards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; align-items: start; }
+/* 부문은 두 개다 (플래그 제출 랭킹, 완주 랭킹). 나란히 두고, 아주 좁으면 위아래로 접힌다. */
+.boards { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 22px; align-items: start; }
 .board { background: rgba(255, 255, 255, .03); border: 1px solid rgba(255, 255, 255, .08); border-radius: 16px; overflow: hidden; }
 .board header { padding: 14px 18px; border-bottom: 4px solid var(--c); background: linear-gradient(180deg, color-mix(in srgb, var(--c) 22%, transparent), transparent); }
 .board h2 { margin: 0; font-size: 28px; font-style: italic; font-weight: 900; color: var(--c); }
 .board header p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
-.board.circuit { --c: var(--purple); } .board.hack { --c: var(--red); } .board.trap { --c: var(--blue); }
-.row { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto auto; gap: 12px; align-items: center; padding: 11px 18px;
+.board.flag { --c: var(--green); } .board.finish { --c: var(--purple); }
+.row { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 11px 18px;
   border-top: 1px solid rgba(255, 255, 255, .05); font-size: 21px; }
 .row.p1 { background: rgba(255, 210, 63, .1); } .row.p1 .pos { color: #ffd23f; }
 .row.p2 .pos { color: #c9d1d9; } .row.p3 .pos { color: #d08a52; }
 .pos { font: 900 28px var(--num); font-style: italic; }
 .name { font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .val { font: 900 26px var(--num); color: var(--c); text-align: right; white-space: nowrap; }
-.chips { display: flex; gap: 4px; }
-.chips i { width: 16px; height: 16px; border-radius: 4px; border: 2px solid #333; }
-.chips i.mid.got { background: var(--blue); border-color: var(--blue); }
-.chips i.high.got { background: var(--orange); border-color: var(--orange); }
-.chips i.crit.got { background: var(--red); border-color: var(--red); }
 .empty { color: var(--muted); font-size: 18px; padding: 26px 18px; margin: 0; }
 footer { margin-top: 22px; color: var(--muted); font-size: 15px; }

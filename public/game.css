@@ -56,6 +56,9 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 
 /* HUD: 순위 타워 */
 #hud { position: absolute; inset: 0; pointer-events: none; }
+/* 배너와 무전은 Esc 메뉴 위에 떠야 한다. 메뉴를 열어 둔 동안 생긴 알림이 메뉴에 가려지지 않게.
+   #hud 가 pointer-events: none 이라 올려도 메뉴 조작을 막지 않는다. */
+#banner, #radio, #rcmsg { z-index: 5; }
 .tower { position: absolute; left: 18px; top: 18px; width: 210px; background: var(--glass); border-radius: 10px; overflow: hidden;
   border: 1px solid var(--line); font-family: var(--num); }
 .thead { padding: 8px 12px; background: linear-gradient(90deg, var(--orange), #c03e00); color: #140700; font-weight: 900; font-style: italic; font-size: 15px; }
@@ -165,36 +168,6 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 .dberr { margin: 0 0 8px; padding: 10px 12px; background: #2a1414; border-left: 3px solid #e8212b; border-radius: 6px;
   font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all; color: #ffb3b3; }
 
-/* 의뢰 진행 (Esc 메뉴) */
-.chainsum { display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; margin: 6px 0 12px; }
-.chainsum b { font: 800 20px ui-monospace, SFMono-Regular, Menlo, monospace; }
-.chain { display: grid; gap: 6px; margin-bottom: 14px; }
-.crow { display: grid; grid-template-columns: 26px 92px 1fr auto auto; gap: 10px; align-items: center;
-  padding: 9px 12px; border-radius: 8px; background: rgba(255, 255, 255, .04);
-  border: 1px solid rgba(255, 255, 255, .06); border-left: 4px solid rgba(255, 255, 255, .12); }
-.crow .cno { font: 800 15px ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .65; }
-.crow .ctac { font-size: 11.5px; opacity: .6; font-weight: 800; letter-spacing: .04em; }
-.crow .ctit { font-weight: 800; }
-.crow .cgoal { display: block; font-size: 12px; opacity: .62; font-weight: 400; margin-top: 2px; }
-.crow .ccwe { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .5; }
-.crow .cpts { font: 800 13px ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .85; }
-.crow.done { border-left-color: #22c55e; background: rgba(34, 197, 94, .1); }
-.crow.done .cno::before { content: '\2713 '; color: #22c55e; }
-.crow.active { border-left-color: var(--orange); box-shadow: 0 0 0 1px rgba(253, 91, 11, .35); }
-.crow.active .ctit { color: var(--orange); }
-.crow.locked { opacity: .4; }
-.hints { display: grid; gap: 6px; margin-bottom: 12px; }
-.hintline { margin: 0; padding: 8px 10px; background: rgba(250, 204, 21, .08); border-left: 3px solid var(--yellow);
-  border-radius: 6px; font-size: 13px; line-height: 1.6; }
-.bonus { display: grid; gap: 4px; }
-.brow { display: grid; grid-template-columns: 34px 1fr auto auto; gap: 10px; align-items: center;
-  padding: 7px 10px; border-radius: 6px; background: rgba(255, 255, 255, .04); font-size: 13px; }
-.brow b { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .7; }
-.brow .bs { opacity: .55; }
-.brow .bp { font: 800 12px ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .7; }
-.brow.got { background: rgba(34, 197, 94, .1); }
-.brow.got .bs { opacity: .95; }
-
 /* 타이밍 서버 콘솔 (2단계 통과 후 생긴다) */
 .prompt { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; color: #22c55e; white-space: nowrap; }
 .searchrow .prompt + input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -232,7 +205,6 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 
 /* 피트 박스 */
 .pit { background: linear-gradient(90deg, transparent 45%, rgba(0, 0, 0, .45)); backdrop-filter: none; place-items: center end; padding-right: 24px; }
-.reveal { margin: 12px 0 4px; padding: 10px 14px; border-radius: 10px; background: rgba(178, 107, 255, .14); border-left: 4px solid var(--purple); line-height: 1.5; }
 .pitcard { width: min(440px, 92vw); max-height: 90vh; overflow: auto; padding: 22px 24px; border-radius: 16px; background: var(--glass); border: 1px solid var(--line); }
 .pitcard h2 { margin: 0 0 6px; font-style: italic; }
 .tyres { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px 0; }
@@ -255,12 +227,10 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 .cr .pos { font-weight: 900; }
 .cr .t { text-align: right; font-variant-numeric: tabular-nums; }
 .cr .pen { color: var(--red); }
-.score { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+.score { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin: 10px 0; }
 .score div { padding: 10px 12px; border-radius: 10px; background: rgba(255, 255, 255, .05); }
 .score small { display: block; color: var(--muted); font-size: 12px; }
 .score b { font-size: 24px; font-family: var(--num); }
-.score .total { background: var(--orange); color: #140700; }
-.score .total small { color: #3a1500; }
 
 /* 알림 */
 .toasts { position: absolute; right: 18px; top: 50%; display: grid; gap: 8px; justify-items: end; pointer-events: none; }
@@ -284,7 +254,9 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 .ers.n1tro { border-color: rgba(178, 107, 255, .7); }
 .ers.n1tro i { background: linear-gradient(90deg, #6d28d9, var(--purple)); }
 .ers.n1tro.on { box-shadow: 0 0 18px var(--purple); border-color: var(--purple); }
-.ranks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0 4px; }
+/* 부문이 네 개다. 좁으면 접힌다. */
+.ranks { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; margin: 12px 0 4px; }
+.okline { color: var(--green, #2fd36b); font-weight: 700; }
 .ranks div { padding: 10px 12px; border-radius: 10px; background: rgba(255, 255, 255, .05); display: grid; gap: 2px; }
 .ranks small { color: var(--muted); font-size: 12px; }
 .ranks b { font: 900 20px var(--num); }

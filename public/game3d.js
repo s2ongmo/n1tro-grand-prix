@@ -20,8 +20,9 @@
     shop: null, car: null, rc: [], rcSeen: 0, radio: [], radioSeen: new Set(), remaining: null, lastFrame: 0,
     attractZ: 0, hudT: 0, bestSector: [Infinity, Infinity, Infinity], sectorCol: ['', '', ''], polls: [], sound: true,
     lastLapMs: null, bestLapMs: null, serverBest: null, keyHintT: 0, finishing: false,
-    // 레드팀 체인. 서버가 /api/session/state 로 내려 준다.
-    chain: null, chainHints: [], debrief: null, found: {}, vulns: [], points: 0, consoleLog: [], brief: null,
+    // 체인 진행판. 서버가 /api/session/state 로 내려 준다. 메뉴의 콘솔·제출 탭을 열지 정할 때만 쓴다.
+    chain: null, consoleLog: [], brief: null,
+    flag: null,  // 설계도 회수 시각 {at_ms, via, tries}
   };
 
   // 공통 ------------------------------------------------------------------------
@@ -113,6 +114,11 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || '출발할 수 없어요.');
       S.brief = data.briefing;
+      if (data.resumed) {        // 새로고침하고 돌아왔다. 브리핑을 다시 보여 주지 않는다.
+        $('title').hidden = true;
+        await ready();
+        return;
+      }
       showBrief(data);
     } catch (err) {
       toast(err.message, 'bad');
@@ -125,19 +131,10 @@
     $('title').hidden = true;
     $('brief').hidden = false;
     $('briefname').textContent = data.driver;
-    // 의뢰서 본문은 서버가 준 brief 로 채운다 (lab_link.BRIEF).
+    // 화면은 레이스 브리핑만 보여 준다. 의뢰서 본문(lab_link.BRIEF)은 응답에 그대로 실려
+    // 나가므로 패킷을 보는 사람만 읽는다. 게임 화면이 숨은 과제를 먼저 말하면 안 된다.
     const b = (data.briefing && data.briefing.brief) || null;
-    if (b) {
-      const mins = Math.round((b.time_limit_s || 600) / 60);
-      $('briefcap').textContent = `${mins}분`;
-      $('briefgoal').textContent = b.goal;
-      $('briefscope').replaceChildren(
-        ...(b.scope_in || []).map((x) => h('li', null, h('b', { text: '범위 안' }), ` ${x}`)),
-        ...(b.scope_out || []).map((x) => h('li.muted', null, h('b', { text: '범위 밖' }), ` ${x}`)));
-      $('briefrules').replaceChildren(
-        ...(b.rules || []).map((x) => h('li', { text: x })),
-        h('li.muted', { text: b.note || '' }));
-    }
+    if (b) $('briefcap').textContent = `${Math.round((b.time_limit_s || 600) / 60)}분`;
     drawMap($('briefmap'), null, 3);
     $('ready').focus();
   }
@@ -166,6 +163,10 @@
       S.keyHintT = 18;
       startPolls();
       refresh('shop');
+      if (data.resumed) {
+        banner('판이 이어집니다', 'yellow', 3000);
+        toast(`남은 시간 ${Math.floor(data.cap_ms / 60000)}분 ${Math.round(data.cap_ms % 60000 / 1000)}초. 진행 상황은 그대로입니다.`, 'ok');
+      }
     } catch (err) {
       S.started = false;
       $('ready').disabled = false;
@@ -231,35 +232,21 @@
       if (!res.ok) return;
       const st = await res.json();
       S.remaining = st.remaining_ms;
-      S.points = st.points;
-      const hadShell = !!(S.chain && S.chain.shell_unlocked);
+      const hadDone = (S.chain && S.chain.done) || 0;
       S.chain = st.chain || null;
-      S.chainHints = st.chain_hints || [];
-      S.debrief = st.chain_debrief || null;
-      S.found = st.found || {};
-      S.vulns = st.vulns || [];
+      S.flag = st.flag || S.flag;
+      // 게임 화면은 숨은 과제(체인 단계, 보너스 취약점, 설계도)를 말하지 않는다. 그래서 그런
+      // 이벤트(stage, found, flag)는 받기만 하고 띄우지 않는다. 같은 내용은 응답 패킷에 그대로 있다.
       for (const ev of st.events) {
         S.since = Math.max(S.since, ev.seq);
         if (ev.type === 'race_control') {
           if (ev.action === 'black_flag') { R.disqualify(ev.car); banner(`${ev.car}번 블랙 플래그`, 'black', 3200); }
           if (ev.action === 'time_penalty') R.penalize(ev.car, ev.seconds);
           net.request('GET', '/api/v1/race-control/messages', undefined, { bg: true });
-        } else if (ev.type === 'stage') {
-          banner(`${STAGE_NO[ev.stage] || ev.stage}단계 통과 · ${ev.title} +${ev.worth}`, 'green', 4200);
-          radioToast('CLIENT', `${ev.impact} (${ev.cwe})`);
-          beep(880, 0.18, 'square', 0.05);
-        } else if (ev.type === 'hint') {
-          radioToast(`${STAGE_NO[ev.stage] || ev.stage}단계 힌트 ${ev.level}`, ev.text);
-        } else if (ev.type === 'found') {
-          banner(`보너스 발견 · ${ev.title} +${ev.worth}`, 'purple', 3200);
         }
       }
-      // 2단계를 통과하면 메뉴에 타이밍 서버 콘솔이 생긴다.
-      if (!hadShell && S.chain && S.chain.shell_unlocked) {
-        radioToast('CLIENT', '타이밍 DB 서버에 셸이 열렸습니다. Esc 메뉴에 콘솔이 생겼어요.');
-        if (S.menu) buildMenu();
-      }
-      if (S.menu && (S.panel === 'brief' || S.panel === 'console')) refreshOpenPanel();
+      // 단계가 오르면 메뉴를 다시 그린다. 콘솔(2단계)과 설계도 제출란(3단계)이 그때 생긴다.
+      if (S.menu && S.chain && S.chain.done !== hadDone) buildMenu();
       if (st.done && !S.done) showResult(st.result);
     } catch (e) { /* 다음 주기에 다시 */ }
   }
@@ -314,7 +301,8 @@
       const res = await fetch('/api/session/finish', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason }), credentials: 'same-origin' });
       const data = await res.json();
-      if (res.ok) showResult(data);
+      if (!res.ok) return;
+      showResult(data);
     } catch (e) { toast('결과를 받지 못했어요. 잠시 뒤 다시 확인합니다.', 'bad'); }
   }
 
@@ -422,19 +410,21 @@
     R.paused = open || !document.hasFocus();
     if (open) { buildMenu(); panel(S.panel || 'timing'); } else $('view').focus();
   }
-  const STAGE_NO = { S1: '1', S2: '2', S3: '3', S4: '4' };
   const CONSOLE_QUICK = ['sudo -l', 'id', 'cat /var/lib/postgresql/MAINTENANCE.txt',
     'sudo find . -exec id \\; -quit', 'sudo find /root -type f'];
-  function refreshOpenPanel() {
-    // 콘솔은 다시 그리면 입력 중인 명령이 날아간다. 의뢰 진행판만 새로 그린다.
-    if (S.panel === 'brief') panel('brief');
-  }
 
   function buildMenu() {
-    const items = [['resume', '계속 달리기'], ['brief', '의뢰 진행'], ['timing', '라이브 타이밍'],
+    // 의뢰 진행 탭은 없앴다. 숨은 과제를 메뉴가 먼저 말해 버리면 숨긴 의미가 없다.
+    // 같은 내용이 /api/session/state 와 /api/v1/chain/board 응답에 그대로 있으므로
+    // 패킷을 보는 사람은 그대로 읽는다.
+    const items = [['resume', '계속 달리기'], ['timing', '라이브 타이밍'],
       ['radio', '팀 무전'], ['rc', '레이스 컨트롤'], ['garage', '차고'], ['shop', '상점']];
     // 2단계를 통과해야 생긴다. 게임 메뉴 안에 있으니 설정상으로도 어색하지 않다.
     if (S.chain && S.chain.shell_unlocked) items.push(['console', '타이밍 서버 콘솔']);
+    // 제출란은 3단계(root)를 통과한 뒤에만 생긴다. 거기까지 간 사람에게는 더 숨길 것이
+    // 없고, 깨끗하게 달리는 참가자는 이 탭을 끝까지 보지 못한다. 제출 경로 자체는
+    // 처음부터 chain.flag_submit 으로 응답에 실려 나간다.
+    if (S.chain && S.chain.done >= 3) items.push(['flag', '설계도 제출']);
     if (S.director) items.push(['director', '레이스 디렉터']);
     items.push(['sound', S.sound ? '소리 끄기 (M)' : '소리 켜기 (M)'], ['quit', '레이스 끝내기']);
     $('menunav').replaceChildren(...items.map(([id, label]) => h('button' + (id === 'director' ? '.dir' : ''),
@@ -444,8 +434,6 @@
     if (id === 'resume') return toggleMenu(false);
     if (id === 'sound') { toggleSound(); return buildMenu(); }
     if (id === 'quit') {
-      // S.panel 을 안 바꾸면, 의뢰 진행판을 열어 둔 상태에서 이걸 누를 때
-      // 1.5초 뒤 폴링의 refreshOpenPanel 이 이 확인 화면을 덮어 버린다.
       S.panel = 'quit';
       buildMenu();
       const box = $('menupanel');
@@ -468,47 +456,7 @@
     // replaceChildren 는 null 을 "null" 텍스트로 넣는다. h() 처럼 빈 값을 걸러 낸다.
     const fill = (...kids) => box.replaceChildren(
       ...kids.flat().filter((k) => k !== null && k !== undefined && k !== false && k !== ''));
-    if (id === 'brief') {
-      const c = S.chain;
-      const b = (S.brief && S.brief.brief) || null;
-      const rows = c ? c.stages.map((s) => h('div.crow.' + s.state, null,
-        h('span.cno', { text: STAGE_NO[s.id] || s.id }),
-        h('span.ctac', { text: s.tactic }),
-        h('span.ctit', null, s.state === 'locked' ? '잠김' : s.title,
-          h('small.cgoal', { text: s.state === 'locked' ? '' : s.goal })),
-        h('span.ccwe', { text: s.cwe }),
-        h('span.cpts', { text: s.state === 'done' ? `+${s.points}`
-          : (s.elapsed_s === null || s.elapsed_s === undefined ? '' : `${s.elapsed_s}s / ${s.budget_s}s`) }))) : [];
-      const hints = (S.chainHints || []).map((x) =>
-        h('p.hintline', { text: `${STAGE_NO[x.stage] || x.stage}단계 힌트 ${x.level}. ${x.text}` }));
-      const bonus = (S.vulns || []).map((v) => {
-        const got = S.found[v.id] !== undefined;
-        return h('div.brow' + (got ? '.got' : ''), null,
-          h('b', { text: v.id }), h('span', { text: v.area }),
-          h('span.bs', { text: got ? (v.title || '찾음') : '아직 못 찾음' }),
-          h('span.bp', { text: `${v.points}점` }));
-      });
-      fill(
-        h('h3', { text: '의뢰 진행' }),
-        b ? h('p.muted', { text: `${b.client} · ${b.goal}` }) : null,
-        c ? h('div.chainsum', null,
-          h('b', { text: `${c.done} / ${c.total}` }),
-          h('span.muted', { text: `체인 ${c.points} / ${c.max_points}점` }),
-          h('span.muted', { text: `힌트 ${(S.chainHints || []).length}개 (하나당 -${c.hint_cost})` }),
-          h('span.muted', { text: `총점 ${S.points || 0}점` })) : null,
-        S.debrief
-          ? h('div.chain', null, ...S.debrief.map((d) => h('div.crow.' + (d.solved ? 'done' : 'locked'), null,
-            h('span.cno', { text: STAGE_NO[d.id] || d.id }), h('span.ctac', { text: d.tactic }),
-            h('span.ctit', null, d.title, h('small.cgoal', { text: d.lesson })),
-            h('span.ccwe', { text: d.cwe }), h('span.cpts', { text: d.solved ? '통과' : '미통과' }))))
-          : h('div.chain', null, ...rows),
-        hints.length ? h('div.hints', null, ...hints) : null,
-        h('p.muted.tiny', { text: '입구는 이 메뉴의 라이브 타이밍 검색창 하나입니다. 막히면 기다리세요. 힌트가 단계마다 저절로 열립니다.' }),
-        bonus.length ? h('h3', { text: '보너스 과제' }) : null,
-        bonus.length ? h('p.muted.tiny', { text: '체인과 무관합니다. 게임이 쓰는 API 안에 있고, 브라우저 개발자도구나 프록시로 찾습니다.' }) : null,
-        bonus.length ? h('div.bonus', null, ...bonus) : null,
-      );
-    } else if (id === 'console') {
+    if (id === 'console') {
       const out = h('pre.console', { text: S.consoleLog.join('\n') || '명령을 입력하고 Enter 를 누르세요.' });
       const input = h('input#cmd', { placeholder: 'sudo -l', spellcheck: 'false', autocomplete: 'off' });
       const run = async () => {
@@ -533,6 +481,43 @@
           h('button.btn', { type: 'button', onclick: run }, '실행')),
         h('div.quick', null, ...CONSOLE_QUICK.map((c) =>
           h('button.btn.small', { type: 'button', onclick: () => { input.value = c; run(); } }, c))),
+        out);
+      input.focus();
+    } else if (id === 'flag') {
+      const done = S.flag && S.flag.at_ms !== null && S.flag.at_ms !== undefined;
+      const input = h('input#flagv', { placeholder: 'TEAM_N1TRO{...}', maxlength: 300,
+        spellcheck: 'false', autocomplete: 'off' });
+      const out = h('p' + (done ? '.okline' : '.muted'),
+        { text: done ? `회수 확인 · ${fmt.lap(S.flag.at_ms)}` : '' });
+      const send = async () => {
+        const flag = input.value.trim();
+        if (!flag) return;
+        out.className = 'muted';
+        out.textContent = '확인 중...';
+        const r = await net.request('POST', '/api/v1/chain/flag', { flag });
+        if (!r.ok || !r.data) {
+          out.className = 'err';
+          out.textContent = (r.data && (r.data.detail || r.data.error)) || `제출 실패 (${r.status})`;
+          return;
+        }
+        if (!r.data.accepted) {
+          out.className = 'err';
+          out.textContent = `${r.data.detail} (${r.data.tries}번째 시도)`;
+          return;
+        }
+        S.chain = r.data.chain || S.chain;
+        S.flag = { at_ms: r.data.flag_ms, via: r.data.via, tries: r.data.tries };
+        out.className = 'okline';
+        out.textContent = `회수 확인 · ${fmt.lap(r.data.flag_ms)}`;
+        // 배너는 여기서 띄우지 않는다. 서버가 flag 이벤트를 남기므로 1.5초 폴링이 띄운다.
+        // 여기서도 띄우면 같은 소식이 배너 두 번으로 나온다 (2026-11-15 실측).
+        input.value = '';
+        buildMenu();
+      };
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+      fill(h('h3', { text: '설계도 제출' }),
+        h('p.muted', { text: '사내 설계 서버에서 꺼낸 2027 설계도 문자열을 그대로 넣으세요. 맞으면 회수 시각이 타이밍 타워의 플래그 제출 랭킹에 올라갑니다.' }),
+        h('div.searchrow', null, input, h('button.btn', { type: 'button', onclick: send }, '제출')),
         out);
       input.focus();
     } else if (id === 'timing') {
@@ -712,17 +697,15 @@
         h('span', { text: r.team }),
         h('span.t', { text: r.dsq ? '실격' : r.laps < R.laps ? `${r.laps}랩` : r.pos === 1 ? fmt.lap(r.total_ms) : `+${((r.total_ms - leaderMs) / 1000).toFixed(3)}` }),
         h('span.pen', { text: r.penalty_s ? `+${r.penalty_s}초` : '' })))),
+      // 결과 화면도 게임 화면이다. 숨은 과제(체인 단계, 해설, 보너스, 해킹 점수)는 여기서도 말하지 않는다.
+      // 그 내용은 /api/session/state 응답(chain_debrief 등)에만 있다.
       h('div.score', null,
-        h('div', null, h('small', { text: '레이스 포인트' }), h('b', { text: res.race_points })),
-        h('div', null, h('small', { text: `레드팀 체인 ${S.chain ? S.chain.done : 0}/4` }),
-          h('b', { text: S.chain ? S.chain.points : 0 })),
-        h('div', null, h('small', { text: `보너스 ${res.found.length}/${(S.vulns || []).length}` }), h('b', { text: res.vuln_points })),
-        h('div.total', null, h('small', { text: '총점' }), h('b', { text: res.points }))),
-      h('p.reveal', { text: (S.chain && S.chain.done === 4)
-        ? '라이브 타이밍 검색창 하나로 SQL 인젝션에서 시작해 DB 서버 셸, root, 사내 설계도까지 갔습니다. 핵심 취약점은 SQL 인젝션이고, 그것을 서버 장악으로 키운 것은 앱이 DB 슈퍼유저로 붙어 있었다는 점입니다.'
-        : `이 게임의 서버에는 레드팀 체인 4단계가 숨어 있었습니다. ${S.chain ? S.chain.done : 0}단계까지 갔습니다. Esc 메뉴의 의뢰 진행에서 해설을 볼 수 있어요.` }),
-      h('div.ranks', null, ...[['circuit', '서킷 레코드', res.clean_ms ? fmt.lap(res.clean_ms) : '기록 없음'],
-        ['hack', '해킹 점수', `${res.hack_points}점`], ['trap', '스피드 트랩', res.trap_kmh ? `${Math.round(res.trap_kmh)} km/h` : '기록 없음']]
+        h('div', null, h('small', { text: '레이스 포인트' }), h('b', { text: res.race_points }))),
+      // 랭킹 칸. 플래그 제출 랭킹은 실제로 기록이 있는 사람에게만 보인다.
+      h('div.ranks', null, ...[
+        ...(res.flag_ms === null || res.flag_ms === undefined ? [] : [['flag', '플래그 제출 랭킹', fmt.lap(res.flag_ms)]]),
+        ['finish', '완주 랭킹', res.finish_ms !== null && res.finish_ms !== undefined ? fmt.lap(res.finish_ms)
+          : res.finished ? '기록 제외 (규정 위반)' : '완주 못 함']]
         .map(([key, label, value]) => {
           const rk = res.ranks && res.ranks[key];
           return h('div', null, h('small', { text: label }), h('b', { text: value }), h('span', { text: rk ? `타워 ${rk.pos}위${rk.best ? '' : ' (예전 기록이 더 좋음)'}` : '순위 없음' }));

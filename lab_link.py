@@ -117,8 +117,10 @@ HINTS = {
         (30, "root 가 됐습니다. root 만 읽을 수 있던 곳을 보세요. sudo find /root -type f 로 "
              "파일을 찾고, 같은 -exec 로 cat 하면 내용이 나옵니다."),
         (60, "토큰과 사내 서버 주소가 나왔습니다. curl 로 Authorization: Bearer 헤더를 붙여 "
-             "요청하세요. 주의할 점 하나. 명령이 SQL 문자열 안에 들어가므로 작은따옴표는 "
-             "두 개로 겹쳐 써야 합니다. '' 입니다."),
+             "요청하세요. 타이밍 서버 콘솔에서는 평소 셸처럼 작은따옴표를 하나만 씁니다. "
+             "검색창에 직접 칠 때만 SQL 규칙대로 두 개로 겹쳐 쓰세요. 꺼낸 설계도 문자열은 "
+             "POST /api/v1/chain/flag 에 {\"flag\": \"...\"} 로 제출하면 회수 시각이 "
+             "타이밍 타워의 플래그 제출 랭킹에 남습니다."),
     ],
 }
 
@@ -148,46 +150,86 @@ def search(q, timeout=None):
 
 
 def _flatten(res):
-    """응답의 모든 칸을 한 덩어리 문자열로 만듭니다."""
+    """응답의 결과 행을 한 덩어리 문자열로 만듭니다.
+
+    `db_error` 는 일부러 넣지 않습니다. PostgreSQL 의 오류 메시지는 참가자가 보낸 글자를
+    그대로 되돌려 주기 때문에, 거기까지 판정 대상으로 삼으면 `' OR '<표시>` 한 줄로
+    단계를 위조할 수 있습니다. 참가자에게 오류를 보여 주는 것은 그대로 두고
+    (game.py 가 `db_error` 를 따로 내려보냅니다) 판정만 결과 행으로 좁힙니다.
+    """
     parts = []
     for row in res.get("rows") or []:
         for cell in row:
             if cell is not None:
                 parts.append(str(cell))
-    if res.get("db_error"):
-        parts.append(str(res["db_error"]))
     return "\n".join(parts)
 
 
-def classify(res, flag=""):
+def _echoed(text, query):
+    """그 표시가 참가자가 보낸 글자 안에 그대로 있으면 증거로 치지 않습니다."""
+    return bool(text) and bool(query) and text in query
+
+
+def _hit(pattern, blob, query):
+    for m in pattern.finditer(blob):
+        if not _echoed(m.group(0), query):
+            return True
+    return False
+
+
+def classify(res, flag="", token="", query=""):
     """응답 하나를 보고 도달한 가장 높은 단계를 돌려줍니다. 없으면 None.
 
-    무엇을 입력했는지가 아니라 무엇을 얻었는지로 판정합니다.
+    무엇을 입력했는지가 아니라 무엇을 얻었는지로 판정합니다. 그래서 다른 경로로 같은
+    결과를 얻어도 인정됩니다.
+
+    위조를 막는 규칙이 둘 있습니다. 검색어가 SQL 에 그대로 이어 붙는 랩이라, 둘 다 없으면
+    `' UNION SELECT NULL,'uid=0(root)',NULL,NULL --` 한 줄로 3단계까지 위조됩니다 (실측).
+
+    1. **참가자 입력에 그대로 들어 있던 글자는 증거가 아닙니다** (`_echoed`).
+    2. **2단계 이상은 문장을 이어 붙여 실행했을 때만 인정합니다** (`statements > 1`).
+       `COPY ... FROM PROGRAM` 은 세미콜론으로 문장을 스택해야만 쓸 수 있습니다. 한 문장
+       안에서 같은 글자가 나왔다면 `'uid='||'0(root)'` 나 `chr(117)||...` 로 만들어 낸
+       것입니다 (규칙 1만으로는 이게 통과합니다. 2026-11-15 실측).
+
+    설계된 1단계는 `statements` 가 1 이므로 이 게이트를 걸지 않습니다. 그 판의 난수
+    토큰(`DESIGN_TOKEN`)은 참가자가 미리 알 수 없으니 게이트 밖에 둡니다. 그래야 한 문장
+    정공법(`pg_read_file` 등)으로 토큰을 꺼낸 사람도 그대로 인정됩니다.
     """
     blob = _flatten(res)
     if not blob:
         return None
-    # flag 로 직접 맞히는 것은 그 값이 flag 모양일 때만. 짧은 문자열을 그대로 찾으면
-    # 평범한 응답에 우연히 들어 있어 4단계로 오판한다.
-    if flag and len(flag) >= 10 and "{" in flag and flag in blob:
-        return "S4"
-    if _FLAG_MARK.search(blob):
-        return "S4"
-    if _ROOT_MARK.search(blob) or _ROOTFILE_MARK.search(blob):
+    q = query or ""
+    stacked = int(res.get("statements") or 1) > 1
+    # 3단계는 root 전용 파일의 그 판 난수 토큰이 가장 확실한 증거입니다 (게이트 밖).
+    if token and _hit_text("DESIGN_TOKEN=" + token, blob, q):
         return "S3"
-    if _EXEC_MARK.search(blob):
-        return "S2"
-    if _HIDDEN_MARK in blob:
+    if stacked:
+        # 4단계는 그 판의 설계도(flag)를 실제로 꺼내 왔을 때만.
+        if flag and len(flag) >= 10 and "{" in flag and flag in blob and not _echoed(flag, q):
+            return "S4"
+        if not flag and _hit(_FLAG_MARK, blob, q):  # flag 를 모르는 경로(테스트)용 보조
+            return "S4"
+        if _hit(_ROOT_MARK, blob, q) or (not token and _hit(_ROOTFILE_MARK, blob, q)):
+            return "S3"
+        if _hit(_EXEC_MARK, blob, q):
+            return "S2"
+    if _hit_text(_HIDDEN_MARK, blob, q):
         return "S1"
     return None
+
+
+def _hit_text(text, blob, query):
+    return text in blob and not _echoed(text, query)
 
 
 class ChainState:
     """한 세션의 체인 진행 상태. ThreadingHTTPServer 라서 락을 둡니다."""
 
-    def __init__(self, flag="", now=None):
+    def __init__(self, flag="", now=None, token=""):
         self.lock = threading.Lock()
         self.flag = flag
+        self.token = token      # 그 판의 DESIGN_TOKEN. 3단계 증거로 쓴다
         self.found = {}          # stage id -> 맞힌 시각
         self.hints = set()       # (stage id, level) level 은 1 부터
         self.stage_started = {}  # stage id -> 그 단계 시계가 시작된 시각
@@ -206,18 +248,30 @@ class ChainState:
                 return sid
         return None
 
-    def observe(self, res, now):
-        """응답을 보고 단계를 기록합니다. 새로 맞힌 단계 목록을 돌려줍니다.
+    def shift(self, dt):
+        """단계 시계를 dt 초만큼 뒤로 민다. 랩이 끊겨 있는 동안 힌트가 열리지 않게 하려고 쓴다.
+
+        참가자가 아무것도 할 수 없는 시간에 힌트가 저절로 열려 20점씩 깎이면 안 된다.
+        """
+        if dt <= 0:
+            return
+        with self.lock:
+            if self.started_at is not None:
+                self.started_at += dt
+            for sid in list(self.stage_started):
+                self.stage_started[sid] += dt
+
+    def credit(self, stage, now):
+        """그 단계를 맞힌 것으로 기록합니다. 새로 맞힌 단계 목록을 돌려줍니다.
 
         더 높은 단계를 먼저 해냈으면 아래 단계도 함께 인정합니다. 어려운 쪽을
         실제로 해낸 것이므로 앞 단계를 다시 요구할 이유가 없습니다.
         """
-        hit = classify(res, self.flag)
-        if not hit:
+        if stage not in STAGE_BY_ID:
             return []
         newly = []
         with self.lock:
-            upto = STAGE_ORDER.index(hit)
+            upto = STAGE_ORDER.index(stage)
             for sid in STAGE_ORDER[:upto + 1]:
                 if sid not in self.found:
                     self.found[sid] = now
@@ -229,6 +283,15 @@ class ChainState:
             for sid in newly:
                 self.stage_started.setdefault(sid, self.started_at or now)
         return newly
+
+    def observe(self, res, now, query=""):
+        """응답을 보고 단계를 기록합니다. 새로 맞힌 단계 목록을 돌려줍니다.
+
+        `query` 는 그 응답을 만든 참가자 입력입니다. 입력에 그대로 들어 있던 글자는
+        증거로 치지 않으려고 받습니다.
+        """
+        hit = classify(res, self.flag, self.token, query)
+        return self.credit(hit, now) if hit else []
 
     def tick(self, now):
         """시계가 지난 힌트를 엽니다. 새로 열린 (단계, level, 문구) 목록을 돌려줍니다."""
@@ -295,6 +358,14 @@ class ChainState:
                 "max_points": TOTAL_POINTS,
                 "hint_cost": HINT_COST,
                 "shell_unlocked": "S2" in self.found,
+                # 제출 경로. 게임 화면은 이걸 3단계를 통과한 뒤에만 그리지만, 응답에는
+                # 처음부터 실려 나갑니다. 프록시로 패킷을 보는 사람은 여기서 바로 읽습니다.
+                "flag_submit": {
+                    "method": "POST", "path": "/api/v1/chain/flag",
+                    "body": {"flag": "TEAM_N1TRO{...}"},
+                    "note": "꺼낸 설계도 문자열을 그대로 제출하면 회수 시각이 "
+                            "타이밍 타워의 플래그 제출 랭킹에 남습니다.",
+                },
             }
 
     def debrief(self):
@@ -352,8 +423,10 @@ BRIEF = {
     "rules": [
         "입구는 게임 화면의 라이브 타이밍 검색창 하나입니다. 다른 입구는 없습니다.",
         "검색 쿼리는 칸이 네 개입니다 (순위, 드라이버, 팀, 베스트 랩). 다만 이어 붙인 문장은 칸 수를 맞출 필요가 없습니다.",
-        "달리는 중에 Esc 를 누르고 의뢰 진행 을 여세요. 4단계 진행판에 지금 할 일이 한 줄로 떠 있습니다.",
-        "막히면 기다리세요. 힌트가 단계마다 저절로 열립니다. 하나당 20점입니다.",
+        "게임 화면은 아무것도 알려 주지 않습니다. 진행 상황은 /api/session/state 와 "
+        "/api/v1/chain/board 응답의 chain 에 있습니다.",
+        "꺼낸 설계도는 POST /api/v1/chain/flag 에 {\"flag\": \"...\"} 로 제출하세요. "
+        "회수 시각이 타이밍 타워의 플래그 제출 랭킹에 남습니다.",
     ],
     "time_limit_s": 600,
     "hack_budget_s": sum(s["budget_s"] for s in STAGES),
@@ -447,13 +520,14 @@ def read_env():
     return out
 
 
-def reset_lab(build=False, timeout=420):
+def reset_lab(build=False, timeout=420, reuse=False):
     """한 판 시작. 랩을 다시 만들고 그 판의 flag 를 받아 옵니다.
 
-    LAB_RESET=0 이면 컨테이너를 다시 만들지 않고 지금 떠 있는 랩을 그대로 씁니다.
+    LAB_RESET=0 이거나 `reuse` 면 컨테이너를 다시 만들지 않고 지금 떠 있는 랩을 그대로 씁니다.
     테스트는 세션을 수십 개 만들기 때문에 매번 13초짜리 재생성을 돌리면 타임아웃이 납니다.
+    `reuse` 는 다른 사람이 달리는 중일 때 씁니다. 그때 재생성하면 그 사람의 체인이 끊깁니다.
     """
-    if os.environ.get("LAB_RESET", "1") in ("0", "false", "no"):
+    if reuse or os.environ.get("LAB_RESET", "1") in ("0", "false", "no"):
         env = read_env()
         if env.get("FLAG"):
             return {"ok": True, "flag": env["FLAG"], "design_token": env.get("DESIGN_TOKEN", ""),

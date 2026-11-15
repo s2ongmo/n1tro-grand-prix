@@ -30,6 +30,25 @@ def b64(obj):
     return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=").decode()
 
 
+def age_session(driver, seconds):
+    """그만큼 실제로 달린 것처럼 세션 시계를 당긴다.
+
+    완주 랭킹은 "주장한 랩타임이 실제로 흐른 시간보다 빠르면 인정하지 않는다" 로 거르므로
+    (game.py 의 lap), 랩을 즉시 쏘는 테스트는 실제 경과를 흉내 내야 한다.
+    """
+    for s in server.SESSIONS.values():
+        if s.driver == driver and not s.done and s.go_at is not None:
+            now = time.monotonic()
+            with s.lock:
+                if s.go_at > now - seconds:      # 빨간불 지연까지 포함해 충분히 당긴다
+                    shift = s.go_at - (now - seconds)
+                    s.go_at -= shift
+                    s.cap_at -= shift
+                s._lap_wall_at = now - seconds
+            return s
+    raise AssertionError("세션을 찾지 못했습니다: " + driver)
+
+
 class Client:
     def __init__(self, port):
         self.port = port
@@ -126,7 +145,10 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(c.req("GET", "/api/v1/me")[0], 409)  # 준비 완료 전에는 게임 API 가 잠겨 있다
         self.assertEqual(c.req("POST", "/api/session/hint", {"vuln": "V1", "level": 1})[0], 409)
         self.assertEqual(c.req("POST", "/api/session/ready", {})[0], 200)
-        self.assertEqual(c.req("POST", "/api/session/ready", {})[0], 409)
+        # 새로고침하고 돌아온 참가자다. 시계를 다시 켜지 않고 지금 판을 그대로 돌려준다.
+        st, again, _ = c.req("POST", "/api/session/ready", {})
+        self.assertEqual((st, again["resumed"], again["lights_ms"]), (200, True, 0))
+        self.assertTrue(0 < again["cap_ms"] <= 606000, again["cap_ms"])  # 남은 시간이지 새 10분이 아니다
 
     def test_no_session(self):
         c = Client(self.port)
@@ -297,7 +319,7 @@ class RaceTests(unittest.TestCase):
         self.assertEqual([(s, l) for s, l, _ in cs.tick(60.0)], [("S1", 2)])
         self.assertEqual(cs.points(), -2 * lab_link.HINT_COST)
         # 단계를 풀면 다음 단계 시계가 그 시점부터 다시 시작한다.
-        cs.observe({"rows": [[None, "[레이스 컨트롤 메모] x", None, None]]}, 70.0)
+        cs.observe({"rows": [[None, "[레이스 컨트롤 메모] x", None, None]], "statements": 1}, 70.0)
         self.assertEqual(cs.current(), "S2")
         self.assertEqual(cs.tick(114.0), [])
         self.assertEqual([(s, l) for s, l, _ in cs.tick(115.0)], [("S2", 1)])
@@ -305,7 +327,7 @@ class RaceTests(unittest.TestCase):
     def test_chain_credits_lower_stages(self):
         import lab_link
         cs = lab_link.ChainState(flag="TEAM_N1TRO{test_only}", now=0.0)
-        cs.observe({"rows": [[None, "uid=0(root) gid=0(root)", None, None]]}, 5.0)
+        cs.observe({"rows": [[None, "uid=0(root) gid=0(root)", None, None]], "statements": 3}, 5.0)
         self.assertEqual(sorted(cs.found), ["S1", "S2", "S3"])
         self.assertEqual(cs.board(6.0)["current"], "S4")
 
@@ -315,22 +337,188 @@ class RaceTests(unittest.TestCase):
         self.assertIn("''Authorization: Bearer x''", p)
         self.assertNotIn("'Authorization", p.replace("''Authorization", ""))
 
-    def test_v5_sqlite_is_boxed(self):
+    def test_forged_markers_are_not_evidence(self):
+        """참가자가 자기 검색어에 써 넣은 표시는 단계 증거가 아니다.
+
+        이게 없으면 `' UNION SELECT NULL,'uid=0(root)',NULL,NULL --` 한 줄로 3단계까지
+        올라가고, flag 모양 문자열 하나로 4단계 1000점이 나온다 (2026-11-15 실측).
+        """
+        import lab_link
+        cs = lab_link.ChainState(flag="TEAM_N1TRO{real_one}", now=0.0, token="dsn_abcdef")
+        union = "' UNION SELECT NULL,'uid=0(root) gid=0(root)',NULL,NULL --"
+        one = {"rows": [[None, "uid=0(root) gid=0(root)", None, None]], "statements": 1}
+        self.assertEqual(cs.observe(one, 1.0, query=union), [])
+        self.assertEqual(cs.board(1.0)["done"], 0)
+        # 이어붙이기로 쪼개 넣어도 안 된다. 한 문장 안에서 만든 표시는 증거가 아니다.
+        split = "' UNION SELECT NULL,'uid='||'0(root)',NULL,NULL --"
+        self.assertIsNone(lab_link.classify(one, flag="TEAM_N1TRO{real_one}", query=split))
+        self.assertIsNone(lab_link.classify(
+            {"rows": [[None, "TEAM_N1TRO{real_one}", None, None]], "statements": 1},
+            flag="TEAM_N1TRO{real_one}", query="' UNION SELECT NULL,'TEAM_N1TRO{real_on'||'e}' --"))
+        # flag 는 모양이 아니라 그 판의 값으로 판정한다
+        self.assertIsNone(lab_link.classify({"rows": [[None, "TEAM_N1TRO{made_up}", None, None]],
+                                             "statements": 3}, flag="TEAM_N1TRO{real_one}"))
+        # DB 오류 메시지는 참가자 입력을 되돌려 주므로 판정에 쓰지 않는다
+        self.assertIsNone(lab_link.classify({"rows": [], "db_error": "... uid=0(root) ...",
+                                             "statements": 3}))
+        # 랩이 문장을 이어 붙여 실제로 만들어 낸 출력은 그대로 인정한다
+        got = cs.observe({"rows": [[None, "uid=0(root) gid=0(root)", None, None]], "statements": 3}, 2.0,
+                         query=r"sudo find . -exec id \; -quit")
+        self.assertEqual(got, ["S1", "S2", "S3"])
+        # 그 판의 난수 토큰은 한 문장으로 꺼내 와도 인정한다 (정공법을 막지 않는다)
+        cs2 = lab_link.ChainState(flag="TEAM_N1TRO{real_one}", now=0.0, token="dsn_abcdef")
+        self.assertEqual(cs2.observe({"rows": [[None, "DESIGN_TOKEN=dsn_abcdef", None, None]],
+                                      "statements": 1}, 1.0, query="pg_read_file"), ["S1", "S2", "S3"])
+
+    def test_second_racer_does_not_wipe_the_running_lab(self):
+        """두 번째 사람은 그대로 시작할 수 있고, 그 대신 랩을 다시 만들지 않는다.
+
+        랩이 하나뿐이라 새 판마다 재생성하면 달리던 사람의 체인이 끊긴다. 막아야 하는 것은
+        새 참가자가 아니라 재생성이다.
+        """
+        self.race("먼저")
+        c = Client(self.port)
+        st, out, _ = c.req("POST", "/api/session/start", {"driver": "나중"})
+        self.assertEqual(st, 200, out)                      # 동시 플레이는 막지 않는다
+        later = next(s for s in server.SESSIONS.values() if s.driver == "나중")
+        later._lab_thread.join(timeout=30)
+        self.assertFalse(later._reset_lab)                  # 재생성하지 않기로 했고
+        self.assertTrue(later._lab_reset.get("reused"))     # 떠 있는 랩을 그대로 썼다
+
+    def test_hint_clock_pauses_while_lab_is_down(self):
+        """랩이 끊긴 동안에는 힌트가 저절로 열리지 않는다 (아무것도 못 하는데 20점씩 깎이던 문제)."""
+        import lab_link
+        cs = lab_link.ChainState(flag="x", now=0.0)
+        cs.shift(100.0)
+        self.assertEqual(cs.tick(100.0), [])
+        self.assertEqual([(s, l) for s, l, _ in cs.tick(130.0)], [("S1", 1)])
+
+    def test_chain_only_session_is_recorded(self):
+        """체인만 푼 참가자도 기록은 남는다. 보너스 과제를 안 건드려도, 한 바퀴도 안 돌아도."""
+        c = self.race("체인만")
+        s = next(x for x in server.SESSIONS.values() if x.driver == "체인만" and not x.done)
+        s.chain.observe({"rows": [[None, "uid=0(root) gid=0(root)", None, None]], "statements": 3}, time.monotonic())
+        res = c.req("POST", "/api/session/finish", {"reason": "quit"})[1]
+        self.assertEqual((res["chain_done"], res["found"]), (3, []))
+        self.assertEqual(res["hack_points"], 800)              # 결과 화면 점수에는 그대로 들어간다
+        tower = c.req("GET", "/api/tower")[1]
+        self.assertEqual(tower["count"], 1)                    # 기록됐다
+        self.assertEqual(sorted(tower["boards"]), ["finish", "flag"])   # 랭킹은 두 부문뿐
+        self.assertEqual((tower["boards"]["flag"], tower["boards"]["finish"]), ([], []))
+
+    # 설계도(flag) 제출과 회수 시각 ------------------------------------------
+
+    def _arm_flag(self, driver, flag, aged=0):
+        """그 세션의 그 판 flag 를 테스트가 아는 값으로 고정한다."""
+        s = next(x for x in server.SESSIONS.values() if x.driver == driver and not x.done)
+        if aged:
+            age_session(driver, aged)
+        with s.lock:
+            s.lab_flag = flag
+            s.chain.flag = flag
+        return s
+
+    def test_flag_submission_records_the_time(self):
+        """맞는 설계도를 제출하면 4단계가 인정되고 회수 시각이 플래그 제출 랭킹에 오른다."""
+        c = self.race("제출자")
+        self._arm_flag("제출자", "TEAM_N1TRO{submit_me}", aged=6)
+        st, out, _ = c.api("POST", "/api/v1/chain/flag", {"flag": "  TEAM_N1TRO{submit_me}  "})
+        self.assertEqual(st, 200, out)
+        self.assertTrue(out["accepted"])
+        self.assertTrue(out["first"])
+        self.assertGreater(out["flag_ms"], 0)
+        self.assertEqual(out["chain"]["done"], 4)
+        # 제출 경로는 처음부터 응답에 실려 나간다 (게임 화면이 아니라 패킷의 단서다)
+        self.assertEqual(out["chain"]["flag_submit"]["path"], "/api/v1/chain/flag")
+        res = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+        self.assertEqual((res["flag_ms"], res["flag_via"]), (out["flag_ms"], "submit"))
+        board = c.req("GET", "/api/tower")[1]["boards"]["flag"]
+        self.assertEqual([(r["driver"], r["flag_ms"]) for r in board], [("제출자", out["flag_ms"])])
+
+    def test_flag_submission_rejects_a_wrong_string(self):
+        """틀린 문자열은 단계도 시각도 주지 않는다."""
+        c = self.race("오답")
+        s = self._arm_flag("오답", "TEAM_N1TRO{right_one}")
+        s.chain.credit("S3", time.monotonic())   # 기록 자체는 남는 참가자로 만든다
+        st, out, _ = c.api("POST", "/api/v1/chain/flag", {"flag": "TEAM_N1TRO{made_up}"})
+        self.assertEqual(st, 200, out)
+        self.assertFalse(out["accepted"])
+        self.assertEqual(out["tries"], 1)
+        self.assertEqual(out["chain"]["done"], 3)
+        self.assertEqual(c.api("POST", "/api/v1/chain/flag", {"flag": "   "})[0], 400)
+        self.assertEqual(c.api("POST", "/api/v1/chain/flag", {"flag": "x" * 301})[0], 400)
+        res = c.req("POST", "/api/session/finish", {"reason": "quit"})[1]
+        self.assertIsNone(res["flag_ms"])
+        tower = c.req("GET", "/api/tower")[1]
+        self.assertEqual(tower["count"], 1)                # 기록은 남고
+        self.assertEqual(tower["boards"]["flag"], [])     # 플래그 제출 랭킹에는 안 오른다
+
+    def test_flag_time_is_stamped_without_submitting(self):
+        """랩 응답에 설계도가 나타난 순간 시계가 선다. 제출란을 못 찾은 사람이 손해 보지 않는다."""
+        c = self.race("자동")
+        s = self._arm_flag("자동", "TEAM_N1TRO{auto_one}", aged=9)
+        now = time.monotonic()
+        with s.lock:   # standings() 가 랩 응답을 받은 뒤에 하는 일과 같다
+            s._stage_events(s.chain.observe(
+                {"rows": [[None, "TEAM_N1TRO{auto_one}", None, None]], "statements": 3}, now), now)
+        self.assertEqual(sorted(s.chain.found), ["S1", "S2", "S3", "S4"])
+        auto = s.flag_ms
+        self.assertGreater(auto, 0)
+        self.assertEqual(s.flag_via, "lab")
+        # 뒤늦게 제출해도 그 시각을 덮어쓰지 않는다
+        st, out, _ = c.api("POST", "/api/v1/chain/flag", {"flag": "TEAM_N1TRO{auto_one}"})
+        self.assertEqual(st, 200, out)
+        self.assertTrue(out["accepted"])
+        self.assertFalse(out["first"])
+        self.assertEqual((out["flag_ms"], out["via"]), (auto, "lab"))
+
+    def test_flag_board_keeps_the_fastest_run_per_driver(self):
+        """같은 드라이버가 두 판을 뛰면 빠른 쪽만 남는다."""
+        for name, flag, aged in (("두판", "TEAM_N1TRO{slow}", 120), ("두판", "TEAM_N1TRO{fast}", 20)):
+            c = self.race(name)
+            self._arm_flag(name, flag, aged=aged)
+            c.api("POST", "/api/v1/chain/flag", {"flag": flag})
+            c.req("POST", "/api/session/finish", {"reason": "flag"})
+        board = c.req("GET", "/api/tower")[1]["boards"]["flag"]
+        self.assertEqual(len(board), 1)
+        self.assertLess(board[0]["flag_ms"], 60_000)
+
+    def test_forged_laps_do_not_make_a_finish(self):
+        """V1 에 안 걸리는 위조 랩으로는 완주 랭킹에 못 오른다.
+
+        45000 은 V1 임계값(45000 미만)에 안 걸리면서 예전 서킷 레코드 1위가 되던 값이다.
+        60000 은 사람 한계보다 느리지만, 실제로는 랩마다 3초밖에 안 흘렀다.
+        """
+        for name, lap_ms in (("임계값", 45000), ("빠른주장", 60000)):
+            c = self.race(name)
+            for lap in range(1, game.LAPS + 1):
+                age_session(name, 3)  # 실제로는 랩마다 3초밖에 안 지났다
+                c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": lap_ms})
+            res = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+            self.assertTrue(res["finished"], name)
+            self.assertNotIn("V1", res["found"])   # 위조 판정 임계값은 설계대로 그대로 둔다
+            self.assertIsNone(res["finish_ms"], name)
+        self.assertEqual(c.req("GET", "/api/tower")[1]["boards"]["finish"], [])
+
+    def test_hostile_search_payloads_do_not_break_the_lab(self):
+        if not self.lab_up():
+            self.skipTest("랩이 떠 있지 않습니다. lab/reset.py 로 먼저 띄우세요.")
         c = self.race()
         bad = [
-            "' UNION SELECT 1,2,randomblob(1000000),4,5 --",
-            "' UNION SELECT 1,2,load_extension('x'),4,5 --",
-            "' UNION SELECT 1,2,(WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r) SELECT max(x) FROM r),4,5 --",
-            "' UNION SELECT 1,2,printf('%.*c', 100000, 'x'),4,5 --",
-            "'; ATTACH DATABASE 'x.db' AS x; --",
-            "' UNION SELECT 1,2,sql,4,5 FROM pragma_table_info('drivers') --",
+            "' UNION SELECT NULL,NULL,NULL,NULL --",
+            "' AND 1=(SELECT 1 FROM pg_class LIMIT 1) --",
+            "' UNION SELECT NULL,repeat('x', 200),NULL,NULL --",
+            "' OR 1=1; --",
+            "')) OR true --",
         ]
         from urllib.parse import quote
         for q in bad:
             st, out, _ = c.req("GET", "/api/v1/standings?driver=" + quote(q))
-            # 막히면 500, 길이 제한에 걸린 printf 는 NULL 로 끝난다. 어느 쪽이든 큰 값은 못 만든다.
-            self.assertTrue(st == 500 or (st == 200 and len(json.dumps(out)) < 5000), (q, st))
-        self.assertFalse(Path("x.db").exists())
+            self.assertEqual(st, 200, (q, st, out))       # 랩이 죽지 않고 정상 형식으로 답한다
+            self.assertIn("chain", out, q)
+        from urllib.parse import quote as _q
+        st, out, _ = c.req("GET", "/api/v1/standings?driver=" + _q("노르드"))
+        self.assertEqual((st, bool(out["rows"])), (200, True))  # 양성 대조: 평범한 검색은 그대로 된다
 
     def test_v6_alg_none(self):
         c = self.race()
@@ -378,6 +566,7 @@ class RaceTests(unittest.TestCase):
     def test_finish_classification_and_tower(self):
         c = self.race("정직")
         for lap in range(1, game.LAPS + 1):
+            age_session("정직", 81)
             c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 80000})
         st, res, _ = c.req("POST", "/api/session/finish", {"reason": "flag"})
         self.assertEqual(st, 200)
@@ -385,8 +574,9 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(res["race_pos"], 10)
         self.assertEqual(res["points"], 1)
         self.assertEqual(res["clean_ms"], 80000)
-        self.assertEqual(res["ranks"]["circuit"]["pos"], 1)
-        self.assertIsNone(res["ranks"]["hack"])
+        self.assertEqual(res["finish_ms"], 240000)             # 세 랩의 합
+        self.assertEqual(res["ranks"]["finish"]["pos"], 1)
+        self.assertIsNone(res["ranks"]["flag"])
         self.assertEqual(c.api("GET", "/api/v1/me")[0], 410)  # 끝난 세션의 게임 API 는 닫힌다
 
         h = self.race("해커")
@@ -402,10 +592,10 @@ class RaceTests(unittest.TestCase):
         dsq = next(r for r in res["classification"] if r["car"] == 1)
         self.assertTrue(dsq["dsq"])
         self.assertIsNone(dsq["pos"])
-        self.assertIsNone(res["clean_ms"])  # 위조 랩은 서킷 레코드에 못 들어간다
+        self.assertIsNone(res["finish_ms"])  # 위조 랩으로 1위를 해도 완주 랭킹에는 못 들어간다
         tower = c.req("GET", "/api/tower")[1]
-        self.assertEqual([r["driver"] for r in tower["boards"]["hack"]], ["해커"])
-        self.assertEqual([r["driver"] for r in tower["boards"]["circuit"]], ["정직"])
+        self.assertEqual([r["driver"] for r in tower["boards"]["finish"]], ["정직"])
+        self.assertEqual(tower["boards"]["flag"], [])
         self.assertEqual(tower["count"], 2)
 
     def test_cap_finishes_and_records(self):
@@ -419,23 +609,51 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(out["result"]["reason"], "cap")
         self.assertFalse(out["result"]["finished"])
         self.assertEqual(out["result"]["points"], 100)
-        self.assertEqual(c.req("GET", "/api/tower")[1]["boards"]["hack"][0]["driver"], "시간초과")
+        self.assertEqual(c.req("GET", "/api/tower")[1]["count"], 1)   # 시간 종료로 끝나도 기록된다
 
-    def test_speed_trap_and_clean_laps(self):
-        c = self.race("트랩")
-        c.api("POST", "/api/v1/laps", {"lap": 1, "lap_ms": 61000, "trap_kmh": 312.4, "clean": True})
-        c.api("POST", "/api/v1/laps", {"lap": 2, "lap_ms": 59000, "trap_kmh": 1999.9, "clean": False})
+    def _laps(self, client, driver, laps):
+        """(lap_ms, clean) 목록을 랩마다 실제로 그만큼 흐른 것처럼 보낸다."""
+        for n, (lap_ms, clean) in enumerate(laps, start=1):
+            age_session(driver, lap_ms / 1000 + 1)
+            client.api("POST", "/api/v1/laps", {"lap": n, "lap_ms": lap_ms, "clean": clean})
+
+    def test_tampered_or_hacked_runs_stay_off_the_finish_board(self):
+        """조작 감지 랩이 하나라도 섞이거나, 차를 해킹했거나, 정직한 랩을 위조값으로 덮으면 완주 랭킹에서 빠진다."""
+        # 1. 화면이 메모리 조작을 감지한 랩(clean=False)이 하나 섞인 완주
+        c = self.race("조작")
+        self._laps(c, "조작", [(61000, True), (59000, False), (60000, True)])
         self.assertEqual(c.api("POST", "/api/v1/laps", {"lap": 3, "lap_ms": 60000, "trap_kmh": -1})[0], 400)
-        res = c.req("POST", "/api/session/finish", {"reason": "quit"})[1]
-        self.assertEqual(res["clean_ms"], 61000)  # 메모리 조작이 감지된 랩은 서킷 레코드에서 빠진다
-        self.assertEqual(res["trap_kmh"], 1999.9)  # 스피드 트랩은 해킹 허용 부문
-        tower = c.req("GET", "/api/tower")[1]
-        self.assertEqual(tower["boards"]["trap"][0]["trap_kmh"], 1999.9)
-        d = self.race("트랩")  # 같은 드라이버가 더 느린 기록을 내도 최고 기록이 남는다
-        d.api("POST", "/api/v1/laps", {"lap": 1, "lap_ms": 65000, "trap_kmh": 200})
-        d.req("POST", "/api/session/finish", {"reason": "quit"})
-        tower = d.req("GET", "/api/tower")[1]
-        self.assertEqual([(r["driver"], r["clean_ms"]) for r in tower["boards"]["circuit"]], [("트랩", 61000)])
+        res = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+        self.assertTrue(res["finished"])
+        self.assertEqual(res["clean_ms"], 60000)  # 정직한 랩 자체는 남지만
+        self.assertIsNone(res["finish_ms"])       # 완주 기록은 세 랩이 다 정직해야 한다
+        # 2. 엔진 출력을 바꾼 차로 그럴듯한 랩타임 완주 (V3)
+        d = self.race("엔진")
+        d.api("PATCH", "/api/v1/garage/car", {"power_kw": 960})
+        self._laps(d, "엔진", [(61000, True)] * game.LAPS)
+        res = d.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+        self.assertIn("V3", res["found"])
+        self.assertIsNone(res["finish_ms"])
+        # 3. 정직하게 세 랩을 돈 뒤 같은 랩 번호를 위조값으로 덮어쓰기
+        e = self.race("덮어쓰기")
+        self._laps(e, "덮어쓰기", [(61000, True)] * game.LAPS)
+        age_session("덮어쓰기", 1)
+        e.api("POST", "/api/v1/laps", {"lap": 2, "lap_ms": 53000})   # 1초 만에 53초 랩이라고 우긴다
+        res = e.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+        self.assertIsNone(res["finish_ms"])
+        tower = e.req("GET", "/api/tower")[1]
+        self.assertEqual(tower["boards"]["finish"], [])
+        self.assertEqual(tower["count"], 3)       # 셋 다 기록 자체는 남는다
+
+    def test_finish_board_keeps_the_fastest_run_per_driver(self):
+        """같은 드라이버가 여러 판을 완주하면 가장 빠른 총 시간 하나만 남는다 (양성 대조 포함)."""
+        for lap_ms in (70000, 65000, 90000):
+            c = self.race("세판")
+            self._laps(c, "세판", [(lap_ms, True)] * game.LAPS)
+            res = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+            self.assertEqual(res["finish_ms"], lap_ms * game.LAPS)
+        board = c.req("GET", "/api/tower")[1]["boards"]["finish"]
+        self.assertEqual([(r["driver"], r["finish_ms"]) for r in board], [("세판", 195000)])
 
     def test_rate_limit_and_body_limit(self):
         c = self.race()
@@ -469,6 +687,11 @@ class RaceTests(unittest.TestCase):
         text = data.decode("utf-8")
         self.assertIn("server.py", text)
         self.assertIn("8079/booth", text)
+        # 반대로 LF 여야만 하는 파일들. entrypoint.sh 가 CRLF 가 되면 도커 빌드가 /bin/sh^M 로 죽고
+        # 3·4단계의 전제(root 전용 토큰 파일)가 통째로 안 심긴다. .gitattributes 가 그걸 막지만
+        # 받는 쪽 설정이 어긋날 수 있어 여기서도 본다.
+        for rel in ("lab/db/entrypoint.sh", "start-mac.command"):
+            self.assertNotIn(b"\r", (HERE / rel).read_bytes(), rel + " 는 LF 줄바꿈이어야 합니다")
 
     def test_no_dash_characters(self):
         files = ([HERE / "game.py", HERE / "server.py", HERE / "README.md", HERE / "start-windows.bat"]
