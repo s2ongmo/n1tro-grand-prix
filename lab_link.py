@@ -126,11 +126,7 @@ HINTS = {
 
 # 판정에 쓰는 표시. 응답 본문에서 찾습니다.
 _HIDDEN_MARK = "레이스 컨트롤 메모"
-_ROOT_MARK = re.compile(r"uid=0\(root\)")
 _EXEC_MARK = re.compile(r"uid=\d+\((?!root)[a-z_]+\)")
-_FLAG_MARK = re.compile(r"TEAM_N1TRO\{[^}]+\}")
-# root 전용 파일의 내용. id 를 찍지 않고 바로 파일을 읽은 경우도 root 증거로 셉니다.
-_ROOTFILE_MARK = re.compile(r"DESIGN_TOKEN=\S+")
 
 
 def search(q, timeout=None):
@@ -192,26 +188,23 @@ def classify(res, flag="", token="", query=""):
        안에서 같은 글자가 나왔다면 `'uid='||'0(root)'` 나 `chr(117)||...` 로 만들어 낸
        것입니다 (규칙 1만으로는 이게 통과합니다. 2026-11-15 실측).
 
-    설계된 1단계는 `statements` 가 1 이므로 이 게이트를 걸지 않습니다. 그 판의 난수
-    토큰(`DESIGN_TOKEN`)은 참가자가 미리 알 수 없으니 게이트 밖에 둡니다. 그래야 한 문장
-    정공법(`pg_read_file` 등)으로 토큰을 꺼낸 사람도 그대로 인정됩니다.
+    설계된 1단계는 `statements` 가 1 이므로 이 게이트를 걸지 않습니다. 3단계는 root 전용
+    파일에 든 그 판의 난수 토큰(`DESIGN_TOKEN`)만 증거로 받습니다. 그래서 `uid=0(root)`를
+    만들어 찍거나 예전 판의 토큰을 출력해도 인정되지 않습니다. 한 문장 정공법으로 현재
+    토큰을 꺼낸 사람은 그대로 인정됩니다.
     """
     blob = _flatten(res)
     if not blob:
         return None
     q = query or ""
     stacked = int(res.get("statements") or 1) > 1
-    # 3단계는 root 전용 파일의 그 판 난수 토큰이 가장 확실한 증거입니다 (게이트 밖).
+    # 3단계는 root 전용 파일의 그 판 난수 토큰만 증거로 받습니다 (게이트 밖).
     if token and _hit_text("DESIGN_TOKEN=" + token, blob, q):
         return "S3"
     if stacked:
         # 4단계는 그 판의 설계도(flag)를 실제로 꺼내 왔을 때만.
         if flag and len(flag) >= 10 and "{" in flag and flag in blob and not _echoed(flag, q):
             return "S4"
-        if not flag and _hit(_FLAG_MARK, blob, q):  # flag 를 모르는 경로(테스트)용 보조
-            return "S4"
-        if _hit(_ROOT_MARK, blob, q) or (not token and _hit(_ROOTFILE_MARK, blob, q)):
-            return "S3"
         if _hit(_EXEC_MARK, blob, q):
             return "S2"
     if _hit_text(_HIDDEN_MARK, blob, q):
@@ -532,7 +525,7 @@ def reset_lab(build=False, timeout=420, reuse=False):
         if env.get("FLAG"):
             return {"ok": True, "flag": env["FLAG"], "design_token": env.get("DESIGN_TOKEN", ""),
                     "reused": True}
-        return {"ok": False, "error": "lab_not_running"}
+        return {"ok": False, "error": "lab_not_running", "reused": True}
     script = os.path.join(LAB_DIR, "reset.py")
     if not os.path.exists(script):
         return {"ok": False, "error": "lab_missing", "path": script}

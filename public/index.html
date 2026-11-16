@@ -24,7 +24,7 @@
           </div>
         </form>
         <p class="tiny">입력한 이름은 부스 모니터 순위표에 표시되고 행사가 끝나면 지웁니다.</p>
-        <p class="tiny">키보드로 운전합니다 · ↑ 가속 · ↓ 브레이크 · ← → 조향</p>
+        <p class="tiny">키보드 또는 게임패드 · ↑ 가속 · ↓ 브레이크 · ← → 조향</p>
       </div>
     </section>
 
@@ -49,10 +49,17 @@
               <li>브레이크로 ERS 를 충전하고 부스트로 씁니다. 슬립스트림도 걸립니다.</li>
               <li>차고에서 윙 세팅을, 상점에서 타이어와 부품을 삽니다.</li>
             </ul>
+            <h3>출발 타이어</h3>
+            <div id="starttyres" class="starttyres" role="group" aria-label="출발 타이어 선택">
+              <button class="starttyre soft" type="button" data-compound="soft" aria-pressed="false"><i></i><span><b>소프트</b><small>빠른 반응</small></span></button>
+              <button class="starttyre medium on" type="button" data-compound="medium" aria-pressed="true"><i></i><span><b>미디엄</b><small>균형</small></span></button>
+              <button class="starttyre hard" type="button" data-compound="hard" aria-pressed="false"><i></i><span><b>하드</b><small>긴 수명</small></span></button>
+            </div>
             <h3>조작</h3>
             <ul class="keylist">
               <li><kbd>↑</kbd> 가속 <kbd>↓</kbd> 브레이크 <kbd>←</kbd><kbd>→</kbd> 조향 <kbd>Space</kbd> DRS</li>
-              <li><kbd>Shift</kbd> ERS 부스트 · <kbd>P</kbd> 피트 인 · <kbd>R</kbd> 복귀 · <kbd>C</kbd> 카메라</li>
+              <li><kbd>Shift</kbd> 드리프트 · <kbd>Ctrl</kbd> 또는 <kbd>N</kbd> ERS 부스트 · <kbd>P</kbd> 피트 인 · <kbd>R</kbd> 복귀</li>
+              <li>패드: 왼쪽 스틱 조향 · RT 가속 · LT 브레이크 · A 부스트 · X 드리프트 · Y DRS</li>
               <li><kbd>Esc</kbd> 메뉴 (라이브 타이밍 · 팀 무전 · 레이스 컨트롤 · 차고 · 상점)</li>
             </ul>
           </div>
@@ -71,7 +78,7 @@
       <div id="rcmsg" class="rcmsg" hidden></div>
       <div id="banner" class="banner" hidden></div>
       <div id="lights" class="lights" hidden><div class="gantry"><i></i><i></i><i></i><i></i><i></i></div></div>
-      <div id="keyhint" class="keyhint">↑ 가속 · ↓ 브레이크 · ←→ 조향 · Space DRS · Shift 부스트 · C 카메라 · P 피트 · Esc 메뉴</div>
+      <div id="keyhint" class="keyhint">↑ 가속 · ↓ 브레이크 · ←→ 조향 · Space DRS · Shift 드리프트 · Ctrl/N 부스트 · C 카메라 · P 피트 · Esc 메뉴</div>
       <div id="director" class="director-badge" hidden>RACE DIRECTOR</div>
       <div id="paused" class="paused-note" hidden>일시정지 · 게임 화면을 클릭하면 계속 달립니다</div>
     </div>

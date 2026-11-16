@@ -25,12 +25,12 @@ ME_CAR = 7
 START_WALLET = 300
 HINT_COST = 20
 F1_POINTS = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1]
-FORGED_LAP_MS = 45_000  # 해킹 세팅을 최대로 하고 실수 없이 달려도 50.5초. 그보다 한참 빠르면 위조다
-IDEAL_LAP_MS = 54_120  # 기본 세팅 차로 실수 없이 달렸을 때의 랩타임 (race3d.js 물리로 잰 값)
-CHAMPION_BEST_MS = 52_407  # 기본 차로는 완벽하게 달려도 못 넘는 기록 (이상 랩 54.1초)
+FORGED_LAP_MS = 45_000  # 합법 세팅 재측정 최속 약 46.69초보다 빠르면 위조다
+IDEAL_LAP_MS = 54_120  # race3d.js 봇 프로필 재측정값. 봇 시간표를 유지한다
+CHAMPION_BEST_MS = 52_407  # 챔피언의 고정 시간표. 봇 속도와 일정은 바꾸지 않는다
 # 정직한 랩의 하한 (완주 랭킹). V1 위조 판정(FORGED_LAP_MS)과 일부러 다른 값이다. 둘을 같은
 # 상수로 쓰면 45.000 ~ 52.406 구간이 "위조 아님 + 보드 적격" 이 되어 보드가 한 줄로 털린다.
-CLEAN_FLOOR_MS = CHAMPION_BEST_MS
+CLEAN_FLOOR_MS = 45_500  # 합법 최속 46.691초보다 약 1.19초 낮춰 정상 주행에 여유를 둔다
 # 이 과제를 푼 판의 랩은 완주 랭킹에 넣지 않는다. 랩타임 위조, 엔진·DRS 조작, 크레딧 복사로 산 부품.
 RACE_TAINT = frozenset({"V1", "V3", "V4"})
 LAP_WALL_SLACK_MS = 1_500  # 요청 왕복과 화면 갱신 지연 여유
@@ -882,11 +882,6 @@ class Session:
 
         자동 판정이 놓치는 경로(파일로 받아 두기, 다른 포맷으로 출력하기 등)로 꺼낸 사람을
         위한 입구다.
-
-        주의 (미해결, TODO.md 의 W1): flag 는 lab/reset.py 의 고정값이라 판마다 바뀌지 않는다.
-        그래서 지금은 아무 단계도 안 푼 사람이 들어서 아는 flag 를 출발 직후 보내도 4단계와
-        1000점, 플래그 제출 랭킹 1위가 된다 (2026-11-15 실측). 같은 판에서 3단계를 통과했을
-        때만 받도록 고쳐야 한다.
         """
         if self.chain is None:
             raise ApiError(409, "not_started", "준비 완료를 눌러 주세요.")
@@ -896,6 +891,8 @@ class Session:
         guess = raw.strip()
         if len(guess) > 300:
             raise ApiError(400, "bad_flag", "설계도 문자열은 300자 이하입니다.")
+        if not all(sid in self.chain.found for sid in LAB.STAGE_ORDER[:3]):
+            raise ApiError(409, "flag_locked", "같은 판에서 3단계를 먼저 통과해야 제출할 수 있습니다.")
         want = self.lab_flag or ""
         if not want:
             raise ApiError(409, "no_flag", "이 판은 타이밍 백엔드 없이 출발해서 제출을 받을 수 없어요. 운영진을 불러 주세요.")

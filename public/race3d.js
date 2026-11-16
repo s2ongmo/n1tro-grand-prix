@@ -10,6 +10,16 @@
   const A_START = 9;            // 봇 스탠딩 스타트 가속
   const PIT_LIMIT = 80 / 3.6;   // 피트 레인 제한 속도
   const CAR_HALF_W = 1.0, CAR_HALF_L = 2.6;
+  const RACING_ROOM = CAR_HALF_W * 2 + 0.8;
+  const DRS_SPEED_MUL = 1.15;
+  const BOOST_POWER_W = 220000;
+  const N1TRO_POWER_W = 420000;
+  const BOOST_SPEED_MUL = 1.09;
+  const N1TRO_SPEED_MUL = 1.16;
+  const DRIFT_THROTTLE_MUL = 0.3;
+  const DRIFT_DRAG_BASE = 5.5;
+  const DRIFT_DRAG_SPEED = 0.07;
+  const DRIFT_DRAG_SLIP = 0.09;
   const COMPOUND = { soft: { grip: 1.08, wear: 0.0105, color: '#ff3b30', name: '소프트' },
     medium: { grip: 1.0, wear: 0.0068, color: '#ffd23f', name: '미디엄' },
     hard: { grip: 0.93, wear: 0.0047, color: '#f2f2f2', name: '하드' } };
@@ -102,7 +112,7 @@
       addr: (slot) => '0x' + (base + slot * 4).toString(16).toUpperCase().padStart(8, '0') };
   })();
   for (const [name, type, init] of [
-    ['speed', 'f32', 0], ['speedShown', 'i32', 0], ['topSpeed', 'f32', 298], ['lapMs', 'i32', 0], ['lap', 'i32', 1],
+    ['speed', 'f32', 0], ['speedShown', 'i32', 0], ['topSpeed', 'f32', 298], ['lapMs', 'f32', 0], ['lap', 'i32', 1],
     ['credits', 'i32', 300], ['ers', 'f32', 100], ['tyre', 'f32', 100], ['drs', 'i32', 0], ['timeScale', 'f32', 1],
     ['trackPos', 'f32', 0], ['position', 'i32', 10], ['gear', 'i32', 1], ['rpm', 'i32', 4000],
     ['ai1', 'f32', 0], ['ai2', 'f32', 0], ['ai3', 'f32', 0], ['ai4', 'f32', 0], ['ai5', 'f32', 0],
@@ -114,10 +124,13 @@
     laps: 4, phase: 'idle', paused: false, raceTime: 0, lightsT: 0, lightsMs: 4000,
     px: 0, pz: 0, py: 0, th: 0, vR: 0, om: 0, steerIn: 0, lat: 0, segI: 0, lastPos: 0,
     offroad: false, kerb: false, shake: 0, hitT: 0, slipping: false, wheelSpin: 0,
-    car: { ...BASE_CAR, drs: 'zones', team: 7 }, compound: 'medium',
-    keys: { up: false, down: false, left: false, right: false, boost: false },
+    car: { ...BASE_CAR, drs: 'zones', team: 7 }, compound: 'medium', startingCompound: 'medium',
+    keys: { up: false, down: false, left: false, right: false, boost: false, drift: false,
+      steer: null, throttle: 0, brake: 0 },
     pit: { request: false, state: null, crewT: 0, stopT: 0 },
-    boosting: false, ownedN1tro: 0, inDrsZone: false, slip: 0, lapTrap: 0, lapTampered: false, tamperFlag: false,
+    boosting: false, drifting: false, speedGainKmh: 0, effectActive: false, effectShadowV: null, wallContactT: 0,
+    ownedN1tro: 0, inDrsZone: false, slip: 0,
+    lapTrap: 0, lapTampered: false, tamperFlag: false,
     sectorFlags: [false, false], crossedStart: false, sectorTimes: [], lastLapMs: null, bestLapMs: null,
     ai: [], me: null, listeners: [], finishedAt: null,
   };
@@ -134,6 +147,8 @@
     const segsT = [tg, Math.max(laps[0] - tg, BOT.lap * 0.8), ...laps.slice(1)];
     return { ...info, slot, d, tg, segsT, lateral: (slot % 2 ? -1 : 1) * (0.4 + Math.random() * 1.2),
       s: s0, lat: T.gridX(slot), v: 0, progress: -d, lap: 0, dsq: false, dsqT: 0, alpha: 1, penalty: 0, avoid: 0,
+      mistakeAt: 18 + Math.random() * 28 + slot * 0.9, mistakeT: 0, mistakeLen: 0, mistakeSide: 1,
+      mistakeLat: 0, brakeT: 0, contactT: 0, braking: false, lockup: false,
       x: 0, y: 0, z: 0, th: 0, pitch: 0 };
   }
   function flying(lapIdx, tau, dur) {
@@ -179,10 +194,19 @@
     R.laps = ready.laps;
     R.me = { ...ready.me };
     R.ai = ready.ai.map(makeBot);
+    const suppliedCompound = ready.starting_compound || ready.compound || ready.tyre;
+    const startingCompound = COMPOUND[suppliedCompound] ? suppliedCompound : R.startingCompound;
+    R.startingCompound = COMPOUND[startingCompound] ? startingCompound : 'medium';
+    R.compound = R.startingCompound;
     R.phase = 'lights';
     R.lightsMs = ready.lights_ms;
     R.lightsT = 0;
     R.raceTime = 0;
+    R.drifting = false;
+    R.effectActive = false;
+    R.effectShadowV = null;
+    R.speedGainKmh = 0;
+    R.wallContactT = 0;
     R.applyCar(ready.car);
     R.applyShop({ wallet: ready.wallet, owned: ready.owned });
     const slot = ready.me.grid;
@@ -205,6 +229,12 @@
     if (!COMPOUND[compound]) return;
     R.compound = compound;
     mem.set('tyre', 100);
+  };
+  R.selectStartingTyre = (compound) => {
+    if (R.phase !== 'idle' || !COMPOUND[compound]) return false;
+    R.startingCompound = compound;
+    R.fitTyres(compound);
+    return true;
   };
 
   // 입력 -----------------------------------------------------------------------------
@@ -241,10 +271,34 @@
   }
   R.aheadGap = aheadGap;
 
+  function updateBotMistake(b, dt) {
+    if (b.mistakeT > 0) {
+      b.mistakeT = Math.max(0, b.mistakeT - dt);
+      const age = b.mistakeLen - b.mistakeT;
+      const phase = clamp(age / Math.max(0.01, b.mistakeLen), 0, 1);
+      b.mistakeLat = b.mistakeSide * 1.8 * Math.sin(Math.PI * phase);
+      b.lockup = age < 0.42 && b.v > 18;
+      if (b.mistakeT <= 0) { b.mistakeLat = 0; b.lockup = false; }
+      return;
+    }
+    b.mistakeLat = 0;
+    b.lockup = false;
+    if (R.raceTime < b.mistakeAt || b.dsq) return;
+    const p = T.pointAt(b.progress);
+    const radius = T.segs[p.i].radius;
+    if (!b.braking && (!Number.isFinite(radius) || radius > 140)) return;
+    b.mistakeLen = 1.25 + Math.random() * 0.55;
+    b.mistakeT = b.mistakeLen;
+    const baseLat = T.line[p.i] + b.lateral;
+    b.mistakeSide = baseLat >= 0 ? 1 : -1;
+    if (Math.random() < 0.35) b.mistakeSide *= -1;
+    b.mistakeAt = R.raceTime + 38 + Math.random() * 52;
+  }
+
   function positionBot(b, dt) {
     const s = ((b.progress % LEN) + LEN) % LEN;
     const p = T.pointAt(s);
-    const lineLat = R.raceTime < b.tg + 1.5 ? T.gridX(b.slot) : T.line[p.i] + b.lateral;
+    const lineLat = R.raceTime < b.tg + 1.5 ? T.gridX(b.slot) : T.line[p.i] + b.lateral + b.mistakeLat;
     const prevLat = b.lat;
     b.lat += (lineLat + b.avoid - b.lat) * Math.min(1, dt * 1.6);
     b.lat = clamp(b.lat, -W + 1.2, W - 1.2);
@@ -264,7 +318,9 @@
     if (R.phase === 'lights') {
       R.lightsT += dtReal * 1000;
       if (R.lightsT >= R.lightsMs) { R.phase = 'race'; R.raceTime = 0; mem.set('lapMs', 0); emit('go'); }
-      mem.set('rpm', clamp(mem.get('rpm') + (R.keys.up ? 9000 : -6000) * dtReal, 4000, 12500));
+      const launchAxis = clamp(Number(R.keys.throttle) || 0, 0, 1);
+      const launchThrottle = Math.max(R.keys.up ? 1 : 0, launchAxis > 0.06 ? launchAxis : 0);
+      mem.set('rpm', clamp(mem.get('rpm') + (launchThrottle > 0.08 ? 9000 : -6000) * dtReal, 4000, 12500));
       return;
     }
     if (R.phase !== 'race' && R.phase !== 'finished') return;
@@ -279,11 +335,19 @@
 
     // 봇
     for (const b of R.ai) {
+      const prevV = b.v;
       const st = botAt(b, R.raceTime);
       b.progress = st.p;
       b.v = st.v;
       b.lap = Math.floor(st.p / LEN) + 1;
-      b.avoid *= Math.max(0, 1 - dtReal * 0.45);
+      const botAcc = (b.v - prevV) / Math.max(dtReal, 1 / 240);
+      if (prevV > 12 && botAcc < -1.2) b.brakeT = 0.32;
+      else b.brakeT = Math.max(0, b.brakeT - dtReal);
+      b.braking = b.brakeT > 0;
+      b.contactT = Math.max(0, b.contactT - dtReal);
+      updateBotMistake(b, dtReal);
+      if (b.lockup) b.braking = true;
+      b.avoid *= Math.max(0, 1 - dtReal * 2.8);
       if (b.dsq) { b.dsqT += dtReal; b.alpha = Math.max(0, 1 - b.dsqT / 3); }
       positionBot(b, dtReal);
     }
@@ -320,7 +384,7 @@
 
     // 입력
     const k = R.keys;
-    let steerT = 0, throttle = false, brake = false;
+    let steerT = 0, throttle = 0, brake = 0;
     if (R.phase === 'finished') {
       const look = T.pointAt(q.s + 14);
       steerT = steerToward(look, T.line[look.i], 2.2);
@@ -330,9 +394,13 @@
       steerT = r.steer; throttle = r.throttle; brake = r.brake;
       if (r.stop) vF = 0;
     } else {
-      steerT = (k.right ? 1 : 0) - (k.left ? 1 : 0);
-      throttle = k.up;
-      brake = k.down;
+      const steerAxis = Number.isFinite(k.steer) ? clamp(k.steer, -1, 1) : 0;
+      const padSteer = Math.abs(steerAxis) > 0.08 ? Math.sign(steerAxis) * (Math.abs(steerAxis) - 0.08) / 0.92 : 0;
+      steerT = clamp((k.right ? 1 : 0) - (k.left ? 1 : 0) + padSteer, -1, 1);
+      const padThrottle = clamp(Number(k.throttle) || 0, 0, 1);
+      const padBrake = clamp(Number(k.brake) || 0, 0, 1);
+      throttle = Math.max(k.up ? 1 : 0, padThrottle > 0.06 ? padThrottle : 0);
+      brake = Math.max(k.down ? 1 : 0, padBrake > 0.06 ? padBrake : 0);
     }
     const rate = steerT === 0 || Math.sign(steerT) !== Math.sign(R.steerIn) ? 7 : 3.2;
     R.steerIn += clamp(steerT - R.steerIn, -rate * dt, rate * dt);
@@ -349,24 +417,55 @@
     const wing = 1 + 0.03 * (clamp(R.car.front_wing, 1, 5) + clamp(R.car.rear_wing, 1, 5) - 6);
     const mu = (COMPOUND[R.compound] || COMPOUND.medium).grip * (0.8 + 0.2 * clamp(life, 0, 100) / 100) * surface * (drsOpen ? 0.9 : 1);
     const aLat = latGrip(vF, mu) * wing;
-    const P = powerW(R.car) + (R.boosting ? (n1tro ? 320000 : 130000) : 0);
-    const vMaxEff = vTop * (drsOpen ? 1.07 : 1) * (1 + 0.06 * slip) * (R.boosting ? (n1tro ? 1.12 : 1.05) : 1) * (auto ? 1 : 1);
+    R.drifting = !auto && R.phase === 'race' && !!k.drift && vF > 6;
+    const baseP = powerW(R.car);
+    const P = baseP + (R.boosting ? (n1tro ? N1TRO_POWER_W : BOOST_POWER_W) : 0);
+    const effectSpeedMul = (drsOpen ? DRS_SPEED_MUL : 1) * (R.boosting ? (n1tro ? N1TRO_SPEED_MUL : BOOST_SPEED_MUL) : 1);
+    const vMaxEff = vTop * effectSpeedMul * (1 + 0.06 * slip);
     const cD = P / (MASS * vMaxEff ** 3);
+    const vMaxBase = vTop * (1 + 0.06 * slip);
+    const cDBase = baseP / (MASS * vMaxBase ** 3);
+    const activeDrive = throttle ? Math.min(P / (MASS * Math.max(vF, 6)), mu * 13 + 2) * throttle : 0;
+    const effectActive = drsOpen || R.boosting;
+    if (effectActive && !R.effectActive) R.effectShadowV = vF;
+    if (!effectActive) { R.effectShadowV = null; R.speedGainKmh = 0; }
+    R.effectActive = effectActive;
     let a = 0;
-    if (throttle) a += Math.min(P / (MASS * Math.max(vF, 6)), mu * 13 + 2);
+    if (throttle) a += activeDrive * (R.drifting ? DRIFT_THROTTLE_MUL : 1);
     a -= cD * vF * vF + 0.25;
-    if (brake) a -= brakeDecel(vF, mu);
+    if (brake) a -= brakeDecel(vF, mu) * brake;
     else if (!throttle) a -= 1.6;
+    if (R.drifting) a -= DRIFT_DRAG_BASE + DRIFT_DRAG_SPEED * vF + DRIFT_DRAG_SLIP * Math.abs(R.vR);
     if (R.offroad) a -= 3 + 0.05 * vF;
     vF = Math.max(0, vF + a * dt);
+    if (effectActive && Number.isFinite(R.effectShadowV)) {
+      let shadowV = Math.max(0, R.effectShadowV);
+      const muBase = (COMPOUND[R.compound] || COMPOUND.medium).grip
+        * (0.8 + 0.2 * clamp(life, 0, 100) / 100) * surface;
+      let shadowA = 0;
+      if (throttle) shadowA += Math.min(baseP / (MASS * Math.max(shadowV, 6)), muBase * 13 + 2)
+        * throttle * (R.drifting ? DRIFT_THROTTLE_MUL : 1);
+      shadowA -= cDBase * shadowV * shadowV + 0.25;
+      if (brake) shadowA -= brakeDecel(shadowV, muBase) * brake;
+      else if (!throttle) shadowA -= 1.6;
+      if (R.drifting) shadowA -= DRIFT_DRAG_BASE + DRIFT_DRAG_SPEED * shadowV + DRIFT_DRAG_SLIP * Math.abs(R.vR);
+      if (R.offroad) shadowA -= 3 + 0.05 * shadowV;
+      shadowV = Math.max(0, shadowV + shadowA * dt);
+      R.effectShadowV = shadowV;
+      R.speedGainKmh = clamp((vF - shadowV) * 3.6, 0, 60);
+    }
     if (auto && vF > PIT_LIMIT) vF = Math.max(PIT_LIMIT, vF - 20 * dt);
 
     // 조향과 회전 (자전거 모델 + 그립 한계)
-    const delta = (R.steerIn * 0.32) / (1 + vF / 26);
+    const delta = (R.steerIn * 0.32 * (R.drifting ? 1.45 : 1)) / (1 + vF / 26);
     let omT = (vF * Math.tan(delta)) / WHEELBASE;
-    const omMax = (aLat * 1.08) / Math.max(vF, 4);
+    if (R.drifting && Math.abs(R.steerIn) > 0.08) {
+      const yawKick = (0.22 + 0.48 * clamp((vF - 6) / 40, 0, 1)) * clamp(Math.abs(R.steerIn) * 1.7, 0, 1);
+      omT += Math.sign(R.steerIn) * yawKick;
+    }
+    const omMax = (aLat * (R.drifting ? 1.95 : 1.08)) / Math.max(vF, 4);
     omT = clamp(omT, -omMax, omMax);
-    R.om += (omT - R.om) * Math.min(1, dt * 9);
+    R.om += (omT - R.om) * Math.min(1, dt * (R.drifting ? 13 : 9));
     const thPrev = R.th;
     R.th += R.om * dt;
     // 속도 벡터는 그대로 두고 차만 돌린 뒤, 그립만큼 옆미끄럼을 지운다
@@ -375,7 +474,7 @@
     const fx = Math.cos(R.th), fz = Math.sin(R.th);
     vF = Math.max(0, vx * fx + vz * fz);
     let vR = vx * -fz + vz * fx;
-    const cancel = aLat * dt;
+    const cancel = aLat * dt * (R.drifting ? 0.9 : 1);
     vR = Math.abs(vR) <= cancel ? 0 : vR - Math.sign(vR) * cancel;
     R.vR = vR;
     R.slipping = Math.abs(vR) > 1.6 && vF > 8;
@@ -392,26 +491,32 @@
     let pen = 0;
     if (qn.lat > wallR - CAR_HALF_W) pen = qn.lat - (wallR - CAR_HALF_W);
     else if (qn.lat < wallL + CAR_HALF_W) pen = qn.lat - (wallL + CAR_HALF_W);
+    R.wallContactT = Math.max(0, R.wallContactT - dtReal);
     if (pen !== 0) {
       R.px -= sn.rx * pen;
       R.pz -= sn.rz * pen;
       const vOut = (fx * vF - fz * vR) * sn.rx * Math.sign(pen) + (fz * vF + fx * vR) * sn.rz * Math.sign(pen);
       if (vOut > 0) {
-        const hard = vOut > 3;
-        vF *= hard ? 0.72 : 0.96;
-        R.vR = -Math.sign(pen) * Math.min(Math.abs(R.vR), 1.5);
+        const hard = vOut > 4.5;
+        if (R.wallContactT <= 0) {
+          const impactLoss = clamp(0.45 + vOut * 0.34, 0.45, 6.5);
+          vF = Math.max(0, vF - impactLoss);
+          R.wallContactT = hard ? 0.18 : 0.1;
+          if (hard) { R.shake = 0.55; R.hitT = 0.35; emit('wall'); }
+        }
+        vF = Math.max(0, vF - (0.35 + vOut * 0.06) * dt);
+        R.vR = -Math.sign(pen) * Math.min(2.2, 0.35 + vOut * 0.12);
         // 벽을 따라 미끄러지도록 차 방향을 트랙 쪽으로 조금 돌린다
         const trackTh = Math.atan2(sn.fz, sn.fx);
         let dth = ((trackTh - R.th + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
-        R.th += dth * (hard ? 0.35 : 0.12);
-        R.om *= 0.3;
-        if (hard) { R.shake = 0.55; R.hitT = 0.35; emit('wall'); }
+        R.th += dth * (hard ? 0.2 : 0.08);
+        R.om *= hard ? 0.55 : 0.8;
       }
     }
     R.shake = Math.max(0, R.shake - dtReal);
     R.hitT = Math.max(0, R.hitT - dtReal);
 
-    // 봇과 부딪힘. 봇은 정해진 시간표로 달리므로, 미리 옆으로 비켜 가게 해서 겹치는 일을 줄인다
+    // 봇과 부딪힘. 뒤에서 접근할 때는 라인을 지키고 나란히 달릴 때만 주행 공간을 남긴다
     R.bumpT = Math.max(0, (R.bumpT || 0) - dtReal);
     if (!auto) {
       for (const b of R.ai) {
@@ -419,25 +524,36 @@
         const bfx = Math.cos(b.th), bfz = Math.sin(b.th);
         const dx = R.px - b.x, dz = R.pz - b.z;
         const dl = dx * bfx + dz * bfz, dr = dx * -bfz + dz * bfx;
-        if (dl > -8 && dl < 32 && Math.abs(dr) < 3.4) {
-          // 내 차가 봇 앞에 있으면 봇이 빈 쪽으로 비킨다 (트랙 끝 쪽이면 반대편으로)
-          let side = dr >= 0 ? -1 : 1;
-          if (Math.abs(b.lat + side * 3) > W - 1.2) side = -side;
-          b.avoid = Math.max(-4.6, Math.min(4.6, b.avoid + side * dtReal * 6));
+        const alongside = Math.abs(dl) < CAR_HALF_L * 1.4;
+        if (alongside && Math.abs(dr) < RACING_ROOM + 1.6) {
+          const bp = T.pointAt(b.s);
+          const baseLine = R.raceTime < b.tg + 1.5 ? T.gridX(b.slot) : T.line[bp.i] + b.lateral + b.mistakeLat;
+          const away = dr >= 0 ? -1 : 1;
+          const roomLat = clamp(qn.lat + away * RACING_ROOM, -W + 1.2, W - 1.2);
+          const wanted = clamp(roomLat - baseLine, -4.6, 4.6);
+          b.avoid += (wanted - b.avoid) * Math.min(1, dtReal * 7);
         }
         if (Math.abs(dl) < CAR_HALF_L * 2 && Math.abs(dr) < CAR_HALF_W * 2) {
           const penL = CAR_HALF_L * 2 - Math.abs(dl), penR = CAR_HALF_W * 2 - Math.abs(dr);
           const rel = Math.abs(vF - b.v);
+          const freshContact = b.contactT <= 0;
           if (penL < penR) {
             R.px += bfx * penL * Math.sign(dl || -1);
             R.pz += bfz * penL * Math.sign(dl || -1);
-            if (dl < 0) vF = Math.min(vF, b.v * 0.95);
+            if (dl < 0 && freshContact) {
+              const closing = Math.max(0, vF - b.v);
+              if (closing > 0.5) {
+                const impactLoss = clamp(0.45 + closing * 0.18, 0.45, 7);
+                vF = Math.max(b.v * 0.78, vF - impactLoss);
+              }
+            }
           } else {
             R.px += -bfz * penR * Math.sign(dr || 1);
             R.pz += bfx * penR * Math.sign(dr || 1);
-            vF *= 0.985;
+            if (freshContact) vF = Math.max(0, vF - clamp(0.2 + rel * 0.025, 0.2, 1.4));
           }
-          if (rel > 3 && R.bumpT <= 0) { R.shake = Math.max(R.shake, 0.25); R.bumpT = 0.6; emit('bump'); }
+          if (freshContact) b.contactT = 0.16;
+          if (freshContact && rel > 3 && R.bumpT <= 0) { R.shake = Math.max(R.shake, 0.25); R.bumpT = 0.6; emit('bump'); }
         }
       }
     }
@@ -463,7 +579,8 @@
     mem.set('gear', gear);
     mem.set('rpm', Math.round(4000 + 7500 * ((kmh % 42) / 42 || 0)));
     R.wheelSpin = (R.wheelSpin + (vF * dt) / 0.36) % (Math.PI * 2);
-    const wearMul = 1 + (Number.isFinite(s0.radius) ? 30 / s0.radius : 0) + (R.boosting ? 0.3 : 0) + (R.slipping ? 1.5 : 0) + (R.offroad ? 2 : 0);
+    const wearMul = 1 + (Number.isFinite(s0.radius) ? 30 / s0.radius : 0) + (R.boosting ? 0.3 : 0)
+      + (R.slipping ? 1.5 : 0) + (R.drifting ? 2.2 : 0) + (R.offroad ? 2 : 0);
     if (R.phase === 'race') mem.set('tyre', Math.max(0, life - COMPOUND[R.compound].wear * wearMul * vF * dt / 2.6));
 
     if (R.phase === 'race') timing(prevPos, pos);
@@ -595,8 +712,10 @@
   R.view = () => {
     const v = mem.get('speed') / 3.6;
     return { px: R.px, py: R.py, pz: R.pz, th: R.th, pitch: R.pitch || 0, v, speedPct: v / 83, steer: R.steerIn,
-      drsOpen: mem.get('drs') === 1, boost: R.boosting, n1tro: R.ownedN1tro > 0, offroad: R.offroad,
-      shake: R.shake, hit: R.hitT > 0, braking: R.keys.down && v > 15, slipping: R.slipping, wheelSpin: R.wheelSpin,
+      drsOpen: mem.get('drs') === 1, boost: R.boosting, drifting: R.drifting, speedGainKmh: R.speedGainKmh,
+      n1tro: R.ownedN1tro > 0, offroad: R.offroad,
+      shake: R.shake, hit: R.hitT > 0, braking: (R.keys.down || Number(R.keys.brake) > 0.08) && v > 15,
+      slipping: R.slipping, wheelSpin: R.wheelSpin,
       pit: R.pit.state, crew: R.pit.state === 'crew' ? R.pit.crewT / R.pit.stopT : R.pit.state === 'stopped' ? 0 : null,
       lights: R.phase === 'lights' ? Math.min(5, Math.floor(R.lightsT / 800) + 1) : R.phase === 'idle' ? 0 : -1,
       cars: R.ai, compound: R.compound, team: R.car.team, flag: R.phase === 'finished', vR: R.vR };

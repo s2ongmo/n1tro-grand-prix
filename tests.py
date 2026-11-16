@@ -293,7 +293,7 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(any("uid=0(root)" in x for x in out["lines"]))
         self.assertEqual(len(out["lines"]), 1)              # -quit 가 한 줄로 끊는다
-        self.assertEqual(out["chain"]["done"], 3)
+        self.assertEqual(out["chain"]["done"], 2)         # root 문자열만으로는 3단계 증거가 아니다
 
         st, out, _ = c.api("POST", "/api/v1/chain/shell",
                            {"cmd": r"sudo find /root/backup/design.env -exec cat {} \;"})
@@ -301,6 +301,7 @@ class RaceTests(unittest.TestCase):
         m = re.search(r"DESIGN_TOKEN=(\S+)", blob)
         u = re.search(r"DESIGN_URL=(\S+)", blob)
         self.assertTrue(m and u, blob)
+        self.assertEqual(out["chain"]["done"], 3)         # 그 판의 root 전용 토큰이 증거다
 
         st, out, _ = c.api("POST", "/api/v1/chain/shell",
                            {"cmd": "curl -s -H 'Authorization: Bearer %s' %s" % (m.group(1), u.group(1))})
@@ -326,8 +327,8 @@ class RaceTests(unittest.TestCase):
 
     def test_chain_credits_lower_stages(self):
         import lab_link
-        cs = lab_link.ChainState(flag="TEAM_N1TRO{test_only}", now=0.0)
-        cs.observe({"rows": [[None, "uid=0(root) gid=0(root)", None, None]], "statements": 3}, 5.0)
+        cs = lab_link.ChainState(flag="TEAM_N1TRO{test_only}", now=0.0, token="dsn_current")
+        cs.observe({"rows": [[None, "DESIGN_TOKEN=dsn_current", None, None]], "statements": 3}, 5.0)
         self.assertEqual(sorted(cs.found), ["S1", "S2", "S3"])
         self.assertEqual(cs.board(6.0)["current"], "S4")
 
@@ -358,17 +359,32 @@ class RaceTests(unittest.TestCase):
         # flag 는 모양이 아니라 그 판의 값으로 판정한다
         self.assertIsNone(lab_link.classify({"rows": [[None, "TEAM_N1TRO{made_up}", None, None]],
                                              "statements": 3}, flag="TEAM_N1TRO{real_one}"))
+        # 서버가 그 판의 값을 모를 때도 모양만 맞는 문자열은 증거가 아니다
+        self.assertIsNone(lab_link.classify({"rows": [[None, "TEAM_N1TRO{made_up}", None, None]],
+                                             "statements": 3}))
         # DB 오류 메시지는 참가자 입력을 되돌려 주므로 판정에 쓰지 않는다
         self.assertIsNone(lab_link.classify({"rows": [], "db_error": "... uid=0(root) ...",
                                              "statements": 3}))
-        # 랩이 문장을 이어 붙여 실제로 만들어 낸 출력은 그대로 인정한다
+        # root 출력도 현재 판의 토큰이 아니면 3단계 증거가 아니다
         got = cs.observe({"rows": [[None, "uid=0(root) gid=0(root)", None, None]], "statements": 3}, 2.0,
                          query=r"sudo find . -exec id \; -quit")
-        self.assertEqual(got, ["S1", "S2", "S3"])
+        self.assertEqual(got, [])
+        old = cs.observe({"rows": [[None, "DESIGN_TOKEN=dsn_old", None, None]], "statements": 3}, 2.0,
+                         query="base64 -d")
+        self.assertEqual(old, [])
         # 그 판의 난수 토큰은 한 문장으로 꺼내 와도 인정한다 (정공법을 막지 않는다)
         cs2 = lab_link.ChainState(flag="TEAM_N1TRO{real_one}", now=0.0, token="dsn_abcdef")
         self.assertEqual(cs2.observe({"rows": [[None, "DESIGN_TOKEN=dsn_abcdef", None, None]],
                                       "statements": 1}, 1.0, query="pg_read_file"), ["S1", "S2", "S3"])
+        from lab import reset as lab_reset
+        original_rnd = lab_reset.rnd
+        lengths = []
+        try:
+            lab_reset.rnd = lambda n: lengths.append(n) or "7f3a"
+            self.assertEqual(lab_reset.make_flag(), "TEAM_N1TRO{do_y0u_kn0w_sql_injecti0n_7f3a}")
+            self.assertEqual(lengths, [4])
+        finally:
+            lab_reset.rnd = original_rnd
 
     def test_second_racer_does_not_wipe_the_running_lab(self):
         """두 번째 사람은 그대로 시작할 수 있고, 그 대신 랩을 다시 만들지 않는다.
@@ -397,7 +413,9 @@ class RaceTests(unittest.TestCase):
         """체인만 푼 참가자도 기록은 남는다. 보너스 과제를 안 건드려도, 한 바퀴도 안 돌아도."""
         c = self.race("체인만")
         s = next(x for x in server.SESSIONS.values() if x.driver == "체인만" and not x.done)
-        s.chain.observe({"rows": [[None, "uid=0(root) gid=0(root)", None, None]], "statements": 3}, time.monotonic())
+        s.chain.token = "dsn_chain_test"
+        s.chain.observe({"rows": [[None, "DESIGN_TOKEN=dsn_chain_test", None, None]],
+                         "statements": 3}, time.monotonic())
         res = c.req("POST", "/api/session/finish", {"reason": "quit"})[1]
         self.assertEqual((res["chain_done"], res["found"]), (3, []))
         self.assertEqual(res["hack_points"], 800)              # 결과 화면 점수에는 그대로 들어간다
@@ -421,7 +439,12 @@ class RaceTests(unittest.TestCase):
     def test_flag_submission_records_the_time(self):
         """맞는 설계도를 제출하면 4단계가 인정되고 회수 시각이 플래그 제출 랭킹에 오른다."""
         c = self.race("제출자")
-        self._arm_flag("제출자", "TEAM_N1TRO{submit_me}", aged=6)
+        s = self._arm_flag("제출자", "TEAM_N1TRO{submit_me}", aged=6)
+        # 같은 판에서 3단계를 풀기 전에는 맞는 값도 받지 않는다.
+        st, locked, _ = c.api("POST", "/api/v1/chain/flag", {"flag": "TEAM_N1TRO{submit_me}"})
+        self.assertEqual((st, locked["error"]), (409, "flag_locked"))
+        self.assertEqual((s.flag_ms, s.flag_tries, s.chain.board(time.monotonic())["done"]), (None, 0, 0))
+        s.chain.credit("S3", time.monotonic())
         st, out, _ = c.api("POST", "/api/v1/chain/flag", {"flag": "  TEAM_N1TRO{submit_me}  "})
         self.assertEqual(st, 200, out)
         self.assertTrue(out["accepted"])
@@ -476,7 +499,8 @@ class RaceTests(unittest.TestCase):
         """같은 드라이버가 두 판을 뛰면 빠른 쪽만 남는다."""
         for name, flag, aged in (("두판", "TEAM_N1TRO{slow}", 120), ("두판", "TEAM_N1TRO{fast}", 20)):
             c = self.race(name)
-            self._arm_flag(name, flag, aged=aged)
+            s = self._arm_flag(name, flag, aged=aged)
+            s.chain.credit("S3", time.monotonic())
             c.api("POST", "/api/v1/chain/flag", {"flag": flag})
             c.req("POST", "/api/session/finish", {"reason": "flag"})
         board = c.req("GET", "/api/tower")[1]["boards"]["flag"]
@@ -703,6 +727,8 @@ class RaceTests(unittest.TestCase):
                     self.assertNotIn(ch, text, f"{f.name} 에 대시 문자 {ch!r}")
 
     def test_ideal_constants(self):
+        self.assertLess(game.FORGED_LAP_MS, game.CLEAN_FLOOR_MS)
+        self.assertLess(game.CLEAN_FLOOR_MS, game.CHAMPION_BEST_MS)
         self.assertLess(game.FORGED_LAP_MS, game.CHAMPION_BEST_MS)
         self.assertTrue(re.fullmatch(r"#[0-9a-f]{6}", game.TEAMS[0][5]))
 

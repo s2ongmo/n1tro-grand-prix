@@ -20,6 +20,10 @@
     shop: null, car: null, rc: [], rcSeen: 0, radio: [], radioSeen: new Set(), remaining: null, lastFrame: 0,
     attractZ: 0, hudT: 0, bestSector: [Infinity, Infinity, Infinity], sectorCol: ['', '', ''], polls: [], sound: true,
     lastLapMs: null, bestLapMs: null, serverBest: null, keyHintT: 0, finishing: false,
+    lastPos: null, finalLapShown: false, lapDeltaMs: null, currentTrace: [], bestTrace: null, traceLap: 1,
+    podiumShown: false, podiumShowing: false, resultRendered: false, startTyre: 'medium',
+    pendingLaps: new Set(), positionCandidate: null, positionCandidateT: 0, positionBannerCooldown: 0,
+    keyboard: Object.create(null), gamepad: null, padDrs: false,
     // 체인 진행판. 서버가 /api/session/state 로 내려 준다. 메뉴의 콘솔·제출 탭을 열지 정할 때만 쓴다.
     chain: null, consoleLog: [], brief: null,
     flag: null,  // 설계도 회수 시각 {at_ms, via, tries}
@@ -63,29 +67,82 @@
   const isTyping = (el) => el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
 
   // 소리 -------------------------------------------------------------------------
-  const audio = { ctx: null, gain: null, o1: null, o2: null, filt: null };
+  const audio = {
+    ctx: null, master: null, gain: null, o1: null, o2: null, o3: null, filt: null,
+    engineNoise: null, windGain: null, windFilt: null, squeal: null, squealGain: null,
+    noise: null, lastGear: null, wasBoosting: false,
+  };
   function audioInit() {
-    if (audio.ctx || !('AudioContext' in globalThis)) return;
-    const ac = new AudioContext();
+    const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (audio.ctx || !AC) return;
+    const ac = new AC();
+    const master = ac.createGain(); master.gain.value = 0.82;
+    const comp = ac.createDynamicsCompressor();
+    comp.threshold.value = -18; comp.knee.value = 18; comp.ratio.value = 5;
+    master.connect(comp); comp.connect(ac.destination);
+
     const gain = ac.createGain(); gain.gain.value = 0;
-    const filt = ac.createBiquadFilter(); filt.type = 'lowpass'; filt.frequency.value = 900;
+    const filt = ac.createBiquadFilter(); filt.type = 'lowpass'; filt.frequency.value = 900; filt.Q.value = 1.4;
     const o1 = ac.createOscillator(); o1.type = 'sawtooth';
-    const o2 = ac.createOscillator(); o2.type = 'square';
-    const g2 = ac.createGain(); g2.gain.value = 0.35;
-    o1.connect(filt); o2.connect(g2); g2.connect(filt); filt.connect(gain); gain.connect(ac.destination);
-    o1.start(); o2.start();
-    Object.assign(audio, { ctx: ac, gain, o1, o2, filt });
+    const o2 = ac.createOscillator(); o2.type = 'triangle';
+    const o3 = ac.createOscillator(); o3.type = 'sine';
+    const g1 = ac.createGain(), g2 = ac.createGain(), g3 = ac.createGain();
+    g1.gain.value = 0.62; g2.gain.value = 0.26; g3.gain.value = 0.13;
+    o1.connect(g1); o2.connect(g2); o3.connect(g3);
+    g1.connect(filt); g2.connect(filt); g3.connect(filt); filt.connect(gain); gain.connect(master);
+
+    const noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    const data = noise.getChannelData(0);
+    for (let k = 0; k < data.length; k++) data[k] = Math.random() * 2 - 1;
+    const bed = ac.createBufferSource(); bed.buffer = noise; bed.loop = true;
+    const engineNoiseFilt = ac.createBiquadFilter(); engineNoiseFilt.type = 'bandpass'; engineNoiseFilt.Q.value = 0.8;
+    const engineNoise = ac.createGain(); engineNoise.gain.value = 0;
+    const windFilt = ac.createBiquadFilter(); windFilt.type = 'highpass'; windFilt.frequency.value = 450;
+    const windGain = ac.createGain(); windGain.gain.value = 0;
+    bed.connect(engineNoiseFilt); engineNoiseFilt.connect(engineNoise); engineNoise.connect(master);
+    bed.connect(windFilt); windFilt.connect(windGain); windGain.connect(master);
+
+    const squeal = ac.createOscillator(); squeal.type = 'triangle';
+    const squealGain = ac.createGain(); squealGain.gain.value = 0;
+    const squealFilt = ac.createBiquadFilter(); squealFilt.type = 'bandpass'; squealFilt.frequency.value = 1100; squealFilt.Q.value = 2.5;
+    squeal.connect(squealFilt); squealFilt.connect(squealGain); squealGain.connect(master);
+
+    o1.start(); o2.start(); o3.start(); bed.start(); squeal.start();
+    Object.assign(audio, { ctx: ac, master, gain, o1, o2, o3, filt, engineNoise, engineNoiseFilt, windGain, windFilt, squeal, squealGain, noise });
+    if (ac.state === 'suspended') ac.resume().catch(() => {});
+  }
+  function resumeAudio() {
+    if (audio.ctx && audio.ctx.state === 'suspended') audio.ctx.resume().catch(() => {});
   }
   function engineSound() {
     if (!audio.ctx) return;
     const t = audio.ctx.currentTime;
     const on = S.sound && S.started && !R.paused && !S.done;
     const rpm = R.mem.get('rpm');
-    const f = 55 + ((rpm - 4000) / 8500) * 190 * (R.boostT > 0 ? 1.15 : 1);
-    audio.o1.frequency.setTargetAtTime(f, t, 0.03);
-    audio.o2.frequency.setTargetAtTime(f / 2, t, 0.03);
-    audio.filt.frequency.setTargetAtTime(600 + (rpm / 12500) * 1800, t, 0.05);
-    audio.gain.gain.setTargetAtTime(on ? (R.keys.up ? 0.07 : 0.035) : 0, t, 0.06);
+    const f = 62 + ((rpm - 4000) / 8500) * 210;
+    audio.o1.frequency.setTargetAtTime(f, t, 0.025);
+    audio.o2.frequency.setTargetAtTime(f * 2.01, t, 0.025);
+    audio.o3.frequency.setTargetAtTime(f * 3.02, t, 0.025);
+    audio.filt.frequency.setTargetAtTime(650 + (rpm / 12500) * 2800, t, 0.04);
+    audio.engineNoiseFilt.frequency.setTargetAtTime(180 + rpm * 0.055, t, 0.05);
+    const throttle = !!R.keys.up || Number(R.keys.throttle || 0) > 0.08;
+    audio.gain.gain.setTargetAtTime(on ? (throttle ? 0.105 : 0.048) : 0, t, 0.055);
+    audio.engineNoise.gain.setTargetAtTime(on ? (throttle ? 0.018 : 0.007) : 0, t, 0.08);
+
+    const speed = Math.max(0, R.mem.get('speed'));
+    const aero = (R.mem.get('drs') === 1 ? 0.026 : 0) + (R.boosting ? 0.035 : 0);
+    audio.windFilt.frequency.setTargetAtTime(350 + speed * 5.2, t, 0.08);
+    audio.windGain.gain.setTargetAtTime(on ? Math.min(0.095, speed / 5200 + aero) : 0, t, 0.09);
+    const sliding = on && (R.slipping || R.drifting) && speed > 35;
+    audio.squeal.frequency.setTargetAtTime(680 + Math.min(900, speed * 2.4 + Math.abs(R.vR || 0) * 55), t, 0.03);
+    audio.squealGain.gain.setTargetAtTime(sliding ? Math.min(0.075, 0.022 + Math.abs(R.vR || 0) * 0.006) : 0, t, sliding ? 0.025 : 0.1);
+
+    const gear = R.mem.get('gear');
+    if (on && audio.lastGear !== null && gear > audio.lastGear && speed > 20) shiftSound();
+    audio.lastGear = gear;
+    if (on && R.boosting && !audio.wasBoosting) boostBurst();
+    audio.wasBoosting = !!R.boosting;
+    audio.master.gain.setTargetAtTime(S.sound ? 0.82 : 0, t, 0.04);
   }
   function beep(freq, dur, type = 'sine', vol = 0.08) {
     if (!audio.ctx || !S.sound) return;
@@ -93,7 +150,44 @@
     const o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
     o.type = type; o.frequency.value = freq;
     g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); g.connect(audio.ctx.destination); o.start(t); o.stop(t + dur + 0.02);
+    o.connect(g); g.connect(audio.master); o.start(t); o.stop(t + dur + 0.02);
+  }
+  function noiseBurst(dur, vol, freq, type = 'bandpass') {
+    if (!audio.ctx || !S.sound) return;
+    const t = audio.ctx.currentTime;
+    const src = audio.ctx.createBufferSource(), filt = audio.ctx.createBiquadFilter(), gain = audio.ctx.createGain();
+    src.buffer = audio.noise; filt.type = type; filt.frequency.value = freq; filt.Q.value = type === 'bandpass' ? 0.8 : 0.35;
+    gain.gain.setValueAtTime(Math.max(0.0001, vol), t);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(filt); filt.connect(gain); gain.connect(audio.master); src.start(t); src.stop(t + dur + 0.02);
+  }
+  function toneDrop(from, to, dur, vol, type = 'sine') {
+    if (!audio.ctx || !S.sound) return;
+    const t = audio.ctx.currentTime;
+    const o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
+    o.type = type; o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(Math.max(20, to), t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(audio.master); o.start(t); o.stop(t + dur + 0.02);
+  }
+  function shiftSound() {
+    noiseBurst(0.075, 0.055, 1800, 'highpass');
+    toneDrop(360, 170, 0.095, 0.035, 'sawtooth');
+  }
+  function contactSound() {
+    noiseBurst(0.14, 0.15, 760, 'lowpass');
+    toneDrop(150, 65, 0.15, 0.08, 'triangle');
+  }
+  function impactSound() {
+    noiseBurst(0.34, 0.26, 420, 'lowpass');
+    toneDrop(105, 34, 0.38, 0.17, 'square');
+  }
+  function windBurst() {
+    noiseBurst(0.48, 0.11, 1350, 'bandpass');
+    toneDrop(820, 420, 0.24, 0.025, 'sine');
+  }
+  function boostBurst() {
+    noiseBurst(0.22, 0.095, 2400, 'highpass');
+    toneDrop(190, 95, 0.18, 0.055, 'sawtooth');
   }
 
   // 타이틀 -----------------------------------------------------------------------
@@ -135,8 +229,19 @@
     // 나가므로 패킷을 보는 사람만 읽는다. 게임 화면이 숨은 과제를 먼저 말하면 안 된다.
     const b = (data.briefing && data.briefing.brief) || null;
     if (b) $('briefcap').textContent = `${Math.round((b.time_limit_s || 600) / 60)}분`;
+    selectStartTyre(S.startTyre);
     drawMap($('briefmap'), null, 3);
     $('ready').focus();
+  }
+
+  function selectStartTyre(compound) {
+    if (!R.COMPOUND[compound]) return;
+    S.startTyre = compound;
+    document.querySelectorAll('#starttyres [data-compound]').forEach((button) => {
+      button.classList.toggle('on', button.dataset.compound === compound);
+      button.setAttribute('aria-pressed', button.dataset.compound === compound ? 'true' : 'false');
+    });
+    if (typeof R.selectStartingTyre === 'function') R.selectStartingTyre(compound);
   }
 
   async function ready() {
@@ -152,6 +257,7 @@
       const teams = DEFAULT_TEAMS.map((t) => ({ ...t }));
       for (const a of data.ai) Object.assign(teams.find((t) => t.team === a.team), { color: a.color, accent: a.accent, car: a.car, name: a.name });
       V.setTeams(teams);
+      if (!data.resumed && typeof R.selectStartingTyre === 'function') R.selectStartingTyre(S.startTyre);
       R.setup(data);
       S.car = data.car;
       S.shop = { wallet: data.wallet, owned: data.owned, items: [] };
@@ -261,15 +367,19 @@
 
   // 레이스 이벤트 -----------------------------------------------------------------------
   R.on((type, d) => {
-    if (type === 'go') { banner('LIGHTS OUT!', 'green', 1600); beep(220, 0.4, 'sawtooth', 0.05); }
+    if (type === 'go') {
+      banner('LIGHTS OUT!', 'green', 1600); beep(220, 0.4, 'sawtooth', 0.05);
+      if (R.laps === 1) setTimeout(() => showFinalLap(), 1700);
+    }
     else if (type === 'lap') submitLap(d);
     else if (type === 'sector') sector(d);
     else if (type === 'invalid') banner('섹터를 건너뛰었어요. 이번 랩은 기록되지 않습니다', 'red', 2600);
     else if (type === 'drsZone') { if (R.drsAvailable() && R.mem.get('drs') !== 1) { banner('DRS 구간 · Space 로 열기', 'green', 1700); beep(1200, 0.08); } }
-    else if (type === 'drs') { beep(d.open ? 600 : 300, 0.05, 'square', 0.04); if (d.open) banner('DRS OPEN', 'green', 900); }
+    else if (type === 'drs') { beep(d.open ? 600 : 300, 0.05, 'square', 0.04); if (d.open) { banner('DRS OPEN', 'green', 900); windBurst(); } }
     else if (type === 'drsNo') toast('여기는 DRS 구간이 아니에요. 초록색 DRS 표시가 뜰 때 Space 를 누르세요.');
     else if (type === 'trap') banner(`SPEED TRAP · ${Math.round(d.kmh)} km/h`, 'blue', 1600);
-    else if (type === 'wall') beep(70, 0.25, 'square', 0.12);
+    else if (type === 'wall') impactSound();
+    else if (type === 'bump') contactSound();
     else if (type === 'pitreq') banner(d.on ? 'BOX BOX · 이번 랩 피트 인' : '피트 인 취소', d.on ? 'yellow' : '', 1800);
     else if (type === 'pitin') banner('피트 레인 · 속도 제한 80 km/h', 'yellow', 2200);
     else if (type === 'pitstop') openPit();
@@ -278,12 +388,66 @@
   });
 
   async function submitLap(d) {
+    const previousBest = S.bestLapMs;
+    const trace = normaliseTrace(S.currentTrace, d.ms);
     S.lastLapMs = d.ms;
     S.bestLapMs = S.bestLapMs === null ? d.ms : Math.min(S.bestLapMs, d.ms);
-    banner(`LAP ${d.lap} · ${fmt.lap(d.ms)}`, d.ms === S.bestLapMs ? 'purple' : '', 2400);
-    const r = await net.request('POST', '/api/v1/laps', { lap: d.lap, lap_ms: d.ms, sectors: d.sectors, tyre: d.tyre, valid: true,
-      trap_kmh: Math.round((d.trap || 0) * 10) / 10, clean: d.clean });
-    if (r.ok && r.data) S.serverBest = r.data.best_ms;
+    S.lapDeltaMs = previousBest === null ? null : d.ms - previousBest;
+    if (d.ms === S.bestLapMs && trace.length > 1) S.bestTrace = trace;
+    S.currentTrace = [];
+    S.traceLap = d.lap + 1;
+    const delta = S.lapDeltaMs === null ? '' : ` · ${formatDelta(S.lapDeltaMs)}`;
+    banner(`LAP ${d.lap} · ${fmt.lap(d.ms)}${delta}`, d.ms === S.bestLapMs ? 'purple' : '', 2400);
+    if (d.lap + 1 === R.laps) setTimeout(() => showFinalLap(), 2450);
+    const payload = { lap: d.lap, lap_ms: d.ms, sectors: d.sectors, tyre: d.tyre, valid: true,
+      trap_kmh: Math.round((d.trap || 0) * 10) / 10, clean: d.clean };
+    const task = postLap(payload);
+    S.pendingLaps.add(task);
+    try {
+      const r = await task;
+      if (r.ok && r.data) S.serverBest = r.data.best_ms;
+      else toast(`LAP ${d.lap} 기록을 서버에 보내지 못했습니다.`, 'bad');
+    } finally {
+      S.pendingLaps.delete(task);
+    }
+  }
+  async function postLap(payload) {
+    let result = { ok: false, status: 0, data: null };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      result = await net.request('POST', '/api/v1/laps', payload);
+      if (result.ok) return result;
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+    return result;
+  }
+  function formatDelta(ms) {
+    if (!Number.isFinite(ms)) return '--';
+    const sign = ms > 0 ? '+' : ms < 0 ? '-' : '±';
+    return `${sign}${(Math.abs(ms) / 1000).toFixed(3)}초`;
+  }
+  function normaliseTrace(points, lapMs) {
+    if (!points.length) return [];
+    let start = 0;
+    for (let k = 1; k < points.length; k++) if (points[k][0] < points[k - 1][0] - T.LEN / 2) start = k;
+    const out = points.slice(start).filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])).sort((a, b) => a[0] - b[0]);
+    if (!out.length) return [];
+    if (out[0][0] > 1) out.unshift([0, Math.max(0, out[0][1] - (out[0][0] / T.LEN) * lapMs)]);
+    out.push([T.LEN, lapMs]);
+    return out;
+  }
+  function bestAt(pos) {
+    const trace = S.bestTrace;
+    if (!trace || trace.length < 2 || pos < trace[0][0] || pos > trace[trace.length - 1][0]) return null;
+    let lo = 0, hi = trace.length - 1;
+    while (lo + 1 < hi) { const mid = (lo + hi) >> 1; if (trace[mid][0] <= pos) lo = mid; else hi = mid; }
+    const a = trace[lo], b = trace[hi], span = b[0] - a[0] || 1;
+    return a[1] + ((pos - a[0]) / span) * (b[1] - a[1]);
+  }
+  function showFinalLap() {
+    if (S.finalLapShown || S.done || R.phase !== 'race') return;
+    S.finalLapShown = true;
+    banner('FINAL LAP', 'flag', 3000);
+    beep(880, 0.18); setTimeout(() => beep(1100, 0.2), 190);
   }
   function sector(d) {
     const ms = d.k === 0 ? d.ms : d.ms - (R.sectorTimes[0] || 0);
@@ -294,16 +458,30 @@
     beep(660, 0.2); setTimeout(() => beep(880, 0.3), 220);
     if (S.finishing) return;
     S.finishing = true;
-    setTimeout(finishRace, 3500, 'flag');
+    setTimeout(finishRace, 900, 'flag');
   }
   async function finishRace(reason) {
-    try {
-      const res = await fetch('/api/session/finish', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason }), credentials: 'same-origin' });
-      const data = await res.json();
-      if (!res.ok) return;
-      showResult(data);
-    } catch (e) { toast('결과를 받지 못했어요. 잠시 뒤 다시 확인합니다.', 'bad'); }
+    const pending = [...S.pendingLaps];
+    if (pending.length) {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]);
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch('/api/session/finish', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason }), credentials: 'same-origin' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `결과 오류 ${res.status}`);
+        showResult(data);
+        return;
+      } catch (e) {
+        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+      }
+    }
+    S.finishing = false;
+    toast('결과를 받지 못했어요. 잠시 뒤 다시 시도해 주세요.', 'bad');
   }
 
   // HUD -----------------------------------------------------------------------------
@@ -328,10 +506,36 @@
     const lit = Math.round(((rpm - 4000) / 8500) * 15);
     S.leds.forEach((led, k) => { led.className = k < lit ? (k < 5 ? 'g' : k < 10 ? 'r' : 'b') : ''; });
     if (S.hudT < 0.1) return;
+    const hudStep = S.hudT;
     S.hudT = 0;
+    S.positionBannerCooldown = Math.max(0, S.positionBannerCooldown - hudStep);
+    const lap = mem.get('lap');
+    const trackPos = mem.get('trackPos');
+    if (lap !== S.traceLap) { S.traceLap = lap; S.currentTrace = []; }
+    if (R.phase === 'race') S.currentTrace.push([trackPos, mem.get('lapMs')]);
     // 순위 타워
     const order = R.order();
-    $('lapno').textContent = `LAP ${Math.min(mem.get('lap'), R.laps)}/${R.laps}`;
+    const me = order.find((row) => row.me);
+    if (me && S.lastPos === null) S.lastPos = me.pos;
+    if (me && me.pos !== S.lastPos && R.phase === 'race') {
+      if (S.positionCandidate !== me.pos) {
+        S.positionCandidate = me.pos;
+        S.positionCandidateT = 0;
+      } else S.positionCandidateT += hudStep;
+      if (S.positionCandidateT >= 0.25) {
+        if (S.positionBannerCooldown <= 0) {
+          banner(`P${S.lastPos} → P${me.pos}`, me.pos < S.lastPos ? 'green' : 'red', 1500);
+          S.positionBannerCooldown = 1.2;
+        }
+        S.lastPos = me.pos;
+        S.positionCandidate = null;
+        S.positionCandidateT = 0;
+      }
+    } else {
+      S.positionCandidate = null;
+      S.positionCandidateT = 0;
+    }
+    $('lapno').textContent = `LAP ${Math.min(lap, R.laps)}/${R.laps}`;
     order.slice(0, 10).forEach((r, k) => {
       const row = S.towerRows[k];
       row.className = 'trow' + (r.me ? ' me' : '') + (r.dsq ? ' dsq' : '');
@@ -344,6 +548,10 @@
     $('lapcur').textContent = fmt.lap(R.phase === 'race' ? mem.get('lapMs') : 0);
     $('laplast').textContent = fmt.lap(S.lastLapMs);
     $('lapbest').textContent = fmt.lap(S.bestLapMs);
+    const reference = bestAt(trackPos);
+    const liveDelta = reference === null || lap <= 1 ? null : mem.get('lapMs') - reference;
+    $('lapdelta').textContent = liveDelta === null ? '--' : formatDelta(liveDelta);
+    $('lapdelta').className = liveDelta === null ? '' : liveDelta <= 0 ? 'gain' : 'loss';
     $('remain').textContent = S.remaining === null ? '7:00' : fmt.clock(S.remaining);
     $('remain').classList.toggle('hurry', S.remaining !== null && S.remaining < 60000);
     $('credits').textContent = mem.get('credits').toLocaleString('ko-KR');
@@ -356,6 +564,9 @@
     $('ers').className = 'ers' + (R.boosting ? ' on' : '') + (R.ownedN1tro > 0 ? ' n1tro' : '');
     $('ersbar').style.width = `${ers}%`;
     $('erslabel').textContent = R.ownedN1tro > 0 ? 'N1TRO' : 'ERS';
+    const gain = Number(R.speedGainKmh ?? (typeof R.view === 'function' ? R.view().speedGainKmh : 0)) || 0;
+    $('speedgain').hidden = !(gain > 0.4 && (mem.get('drs') === 1 || R.boosting));
+    $('speedgain').textContent = `+${gain.toFixed(1)} km/h`;
     const tyre = $('tyre');
     tyre.style.borderColor = R.COMPOUND[R.compound].color;
     tyre.textContent = `${Math.round(mem.get('tyre'))}%`;
@@ -446,6 +657,7 @@
   }
   function toggleSound() {
     S.sound = !S.sound;
+    if (S.sound) resumeAudio();
     toast(S.sound ? '소리 켬' : '소리 끔');
   }
 
@@ -485,7 +697,7 @@
       input.focus();
     } else if (id === 'flag') {
       const done = S.flag && S.flag.at_ms !== null && S.flag.at_ms !== undefined;
-      const input = h('input#flagv', { placeholder: 'TEAM_N1TRO{...}', maxlength: 300,
+      const input = h('input#flagv', { placeholder: '설계도 문자열', maxlength: 300,
         spellcheck: 'false', autocomplete: 'off' });
       const out = h('p' + (done ? '.okline' : '.muted'),
         { text: done ? `회수 확인 · ${fmt.lap(S.flag.at_ms)}` : '' });
@@ -516,7 +728,7 @@
       };
       input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
       fill(h('h3', { text: '설계도 제출' }),
-        h('p.muted', { text: '사내 설계 서버에서 꺼낸 2027 설계도 문자열을 그대로 넣으세요. 맞으면 회수 시각이 타이밍 타워의 플래그 제출 랭킹에 올라갑니다.' }),
+        h('p.muted', { text: '사내 설계 서버에서 꺼낸 2027 설계도 문자열을 그대로 넣으세요. 맞으면 회수 시각이 타이밍 타워의 회수 기록에 올라갑니다.' }),
         h('div.searchrow', null, input, h('button.btn', { type: 'button', onclick: send }, '제출')),
         out);
       input.focus();
@@ -676,47 +888,113 @@
 
   // 결과 ------------------------------------------------------------------------------
   function showResult(res) {
-    if (!res || S.done) return;
+    if (!res || S.resultRendered || S.podiumShowing) return;
+    if (res.reason === 'flag' && !S.podiumShown) { showPodium(res); return; }
+    renderResult(res);
+  }
+  function prepareResult() {
     S.done = true;
     S.racing = false;
     R.paused = true;
     S.polls.forEach(clearInterval);
+    S.polls = [];
     $('menu').hidden = true;
     $('pitbox').hidden = true;
     $('hud').hidden = true;
+  }
+  function showPodium(res) {
+    prepareResult();
+    S.podiumShown = true;
+    S.podiumShowing = true;
     const box = $('result');
-    const me = res.classification.find((r) => r.me) || {};
-    const leaderMs = res.classification.find((r) => r.pos === 1)?.total_ms || 0;
+    const top = (res.classification || []).filter((row) => !row.dsq && row.pos <= 3);
+    const byPos = (pos) => top.find((row) => row.pos === pos);
+    const order = [byPos(2), byPos(1), byPos(3)].filter(Boolean);
+    box.replaceChildren(h('div.podium-scene', null,
+      h('span.tag', { text: 'RACE COMPLETE' }),
+      h('h2', { text: '포디움' }),
+      h('div.podium', null, ...order.map((row) => h(`div.podium-slot.p${row.pos}` + (row.me ? '.me' : ''), null,
+        h('b.podium-code', { text: row.code }),
+        h('span', { text: row.team }),
+        h('strong', { text: row.pos }))))));
+    box.hidden = false;
+    setTimeout(() => {
+      S.podiumShowing = false;
+      renderResult(res);
+    }, 3000);
+  }
+  function renderResult(res) {
+    if (S.resultRendered) return;
+    prepareResult();
+    S.resultRendered = true;
+    const box = $('result');
+    const classification = res.classification || [];
+    const me = classification.find((r) => r.me) || {};
+    const leaderMs = classification.find((r) => r.pos === 1)?.total_ms || 0;
     const reason = { flag: '완주', cap: '시간 종료', quit: '기권' }[res.reason] || '';
     box.replaceChildren(h('div.resultcard', null,
       h('header', null, h('span.tag', { text: `레이스 결과 · ${reason}` }),
         h('h2', { text: res.finished ? `P${me.pos} 완주` : `P${me.pos ?? '-'} · ${res.laps}/${R.laps}랩` }),
         h('p', { text: `${res.driver} · 베스트 랩 ${fmt.lap(res.best_ms)}` })),
-      h('div.classif', null, ...res.classification.map((r) => h('div.cr' + (r.me ? '.me' : '') + (r.dsq ? '.dsq' : ''), null,
+      h('div.classif', null, ...classification.map((r) => h('div.cr' + (r.me ? '.me' : '') + (r.dsq ? '.dsq' : ''), null,
         h('span.pos', { text: r.dsq ? 'DSQ' : r.pos }), h('span', { text: `${r.car}` }), h('b', { text: r.code }),
         h('span', { text: r.team }),
         h('span.t', { text: r.dsq ? '실격' : r.laps < R.laps ? `${r.laps}랩` : r.pos === 1 ? fmt.lap(r.total_ms) : `+${((r.total_ms - leaderMs) / 1000).toFixed(3)}` }),
         h('span.pen', { text: r.penalty_s ? `+${r.penalty_s}초` : '' })))),
-      // 결과 화면도 게임 화면이다. 숨은 과제(체인 단계, 해설, 보너스, 해킹 점수)는 여기서도 말하지 않는다.
-      // 그 내용은 /api/session/state 응답(chain_debrief 등)에만 있다.
       h('div.score', null,
         h('div', null, h('small', { text: '레이스 포인트' }), h('b', { text: res.race_points }))),
-      // 랭킹 칸. 플래그 제출 랭킹은 실제로 기록이 있는 사람에게만 보인다.
-      h('div.ranks', null, ...[
-        ...(res.flag_ms === null || res.flag_ms === undefined ? [] : [['flag', '플래그 제출 랭킹', fmt.lap(res.flag_ms)]]),
-        ['finish', '완주 랭킹', res.finish_ms !== null && res.finish_ms !== undefined ? fmt.lap(res.finish_ms)
-          : res.finished ? '기록 제외 (규정 위반)' : '완주 못 함']]
-        .map(([key, label, value]) => {
-          const rk = res.ranks && res.ranks[key];
-          return h('div', null, h('small', { text: label }), h('b', { text: value }), h('span', { text: rk ? `타워 ${rk.pos}위${rk.best ? '' : ' (예전 기록이 더 좋음)'}` : '순위 없음' }));
-        })),
+      h('div.ranks', null, ...[['finish', '완주 랭킹', res.finish_ms !== null && res.finish_ms !== undefined ? fmt.lap(res.finish_ms)
+        : res.finished ? '기록 제외 (규정 위반)' : '완주 못 함']].map(([key, label, value]) => {
+        const rk = res.ranks && res.ranks[key];
+        return h('div', null, h('small', { text: label }), h('b', { text: value }), h('span', { text: rk ? `타워 ${rk.pos}위${rk.best ? '' : ' (예전 기록이 더 좋음)'}` : '순위 없음' }));
+      })),
       h('button.cta', { type: 'button', onclick: () => location.reload() }, '다음 드라이버')));
     box.hidden = false;
   }
 
   // 입력 ------------------------------------------------------------------------------
-  const KEYMAP = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right' };
+  const KEYMAP = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
+  function syncInput() {
+    const kb = S.keyboard, pad = S.gamepad;
+    R.keys.up = !!kb.ArrowUp;
+    R.keys.down = !!kb.ArrowDown;
+    R.keys.left = !!kb.ArrowLeft;
+    R.keys.right = !!kb.ArrowRight;
+    R.keys.boost = !!(kb.ControlLeft || kb.ControlRight || kb.KeyN || (pad && pad.boost));
+    R.keys.drift = !!(kb.ShiftLeft || kb.ShiftRight || (pad && pad.drift));
+    R.keys.steer = pad ? pad.steer : null;
+    R.keys.throttle = pad ? pad.throttle : 0;
+    R.keys.brake = pad ? pad.brake : 0;
+  }
+  function buttonValue(gp, index) {
+    const button = gp.buttons && gp.buttons[index];
+    return button ? Math.max(button.pressed ? 1 : 0, Number(button.value) || 0) : 0;
+  }
+  function pollGamepad() {
+    let gp = null;
+    if (navigator.getGamepads) {
+      const pads = navigator.getGamepads();
+      gp = [...pads].find((item) => item && item.connected && item.mapping === 'standard') || [...pads].find((item) => item && item.connected) || null;
+    }
+    if (!gp) {
+      S.gamepad = null;
+      S.padDrs = false;
+      syncInput();
+      return;
+    }
+    const raw = Number(gp.axes && gp.axes[0]) || 0;
+    const steer = Math.sign(raw) * Math.pow(Math.abs(raw), 1.25);
+    const throttle = buttonValue(gp, 7);
+    const brake = buttonValue(gp, 6);
+    const drs = buttonValue(gp, 3) > 0.5;
+    S.gamepad = { steer, throttle, brake, boost: buttonValue(gp, 0) > 0.08, drift: buttonValue(gp, 2) > 0.08 };
+    if (S.racing && drs && !S.padDrs) R.press('drs');
+    S.padDrs = drs;
+    syncInput();
+  }
   addEventListener('keydown', (e) => {
+    resumeAudio();
+    if (e.ctrlKey && (e.code === 'KeyR' || e.code === 'KeyP')) e.preventDefault();
     if (e.code === 'Escape') { toggleMenu(); e.preventDefault(); return; }
     if (isTyping(e.target)) return;
     if (e.code === 'Enter') {
@@ -725,22 +1003,32 @@
       return;
     }
     if (!S.racing) return;
-    if (KEYMAP[e.code]) { R.keys[KEYMAP[e.code]] = true; e.preventDefault(); }
-    else if (e.code === 'Space') { R.press('drs'); e.preventDefault(); }
-    else if (e.code === 'KeyN' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') { R.keys.boost = true; e.preventDefault(); }
-    else if (e.code === 'KeyC') toast(V.toggleCam() === 'tcam' ? '카메라: 온보드' : '카메라: 추격');
-    else if (e.code === 'KeyP') R.press('pit');
-    else if (e.code === 'KeyR') R.press('reset');
-    else if (e.code === 'KeyM') toggleSound();
+    if (KEYMAP[e.code] || e.code === 'ControlLeft' || e.code === 'ControlRight' || e.code === 'KeyN' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      S.keyboard[e.code] = true; syncInput(); e.preventDefault(); return;
+    }
+    if (e.ctrlKey && e.code !== 'KeyP' && e.code !== 'KeyR') return;
+    if (e.code === 'Space') { if (!e.repeat) R.press('drs'); e.preventDefault(); }
+    else if (e.code === 'KeyC') { if (!e.repeat) toast(V.toggleCam() === 'tcam' ? '카메라: 온보드' : '카메라: 추격'); e.preventDefault(); }
+    else if (e.code === 'KeyP') { if (!e.repeat) R.press('pit'); e.preventDefault(); }
+    else if (e.code === 'KeyR') { if (!e.repeat) R.press('reset'); e.preventDefault(); }
+    else if (e.code === 'KeyM') { if (!e.repeat) toggleSound(); e.preventDefault(); }
   });
   addEventListener('keyup', (e) => {
-    if (KEYMAP[e.code]) R.keys[KEYMAP[e.code]] = false;
-    if (e.code === 'KeyN' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') R.keys.boost = false;
+    if (KEYMAP[e.code] || e.code === 'ControlLeft' || e.code === 'ControlRight' || e.code === 'KeyN' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      S.keyboard[e.code] = false; syncInput(); e.preventDefault();
+    }
   });
-  const releaseKeys = () => { for (const k of Object.keys(R.keys)) R.keys[k] = false; };
+  const releaseKeys = () => {
+    S.keyboard = Object.create(null);
+    S.gamepad = null;
+    for (const k of Object.keys(R.keys)) R.keys[k] = false;
+    R.keys.steer = null; R.keys.throttle = 0; R.keys.brake = 0;
+  };
   addEventListener('blur', () => { releaseKeys(); if (S.racing) R.paused = true; });
   addEventListener('focus', () => { if (S.racing && !S.menu && !S.pit) R.paused = false; });
-  $('view').addEventListener('mousedown', () => { $('view').focus(); if (S.racing && !S.menu && !S.pit) R.paused = false; });
+  addEventListener('gamepadconnected', (e) => toast(`게임패드 연결 · ${e.gamepad.id}`, 'ok'));
+  addEventListener('gamepaddisconnected', () => { S.gamepad = null; syncInput(); toast('게임패드 연결 해제'); });
+  $('view').addEventListener('mousedown', () => { resumeAudio(); $('view').focus(); if (S.racing && !S.menu && !S.pit) R.paused = false; });
   addEventListener('resize', () => V.resize());
 
   // 시작 ------------------------------------------------------------------------------
@@ -749,6 +1037,7 @@
     S.leds = [...leds.children];
     $('dash').replaceChildren(leds,
       h('div.speedrow', null, h('b#spd', { text: '0' }), h('span', { text: 'km/h' }), h('div.gearbox', null, h('b#gear', { text: 'N' }))),
+      h('div#speedgain.speedgain', { text: '+0.0 km/h', hidden: true }),
       h('div.dashrow', null, h('span#drs.drs', { text: 'DRS' }),
         h('div#ers.ers', null, h('i#ersbar'), h('span#erslabel', { text: 'ERS' })),
         h('span#tyre.tyre', { text: '100%' }), h('span#slip.slip', { text: 'SLIP', hidden: true })));
@@ -757,6 +1046,7 @@
       h('div.secs', null, ...['S1', 'S2', 'S3'].map((s) => h('i', { title: s }))),
       h('div.lbrow', null, h('small', { text: '지난 랩' }), h('b#laplast', { text: '-:--.---' })),
       h('div.lbrow', null, h('small', { text: '베스트' }), h('b#lapbest.purple', { text: '-:--.---' })),
+      h('div.lbrow.delta', null, h('small', { text: '베스트 대비' }), h('b#lapdelta', { text: '--' })),
       h('div.lbrow', null, h('small', { text: '남은 시간' }), h('b#remain', { text: '7:00' })),
       h('div.lbrow', null, h('small', { text: '크레딧' }), h('b#credits', { text: '300' })));
     S.secEls = [...$('lapbox').querySelector('.secs').children];
@@ -765,6 +1055,7 @@
   function frame(ts) {
     const dt = Math.min(0.1, (ts - S.lastFrame) / 1000 || 0);
     S.lastFrame = ts;
+    pollGamepad();
     R.mem.churn(3);
     if (S.racing || S.done) {
       if (!S.done) R.step(dt);
@@ -780,6 +1071,10 @@
   }
   V.setTeams(DEFAULT_TEAMS);
   buildDash();
+  document.querySelectorAll('#starttyres [data-compound]').forEach((button) => {
+    button.addEventListener('click', () => selectStartTyre(button.dataset.compound));
+  });
+  selectStartTyre(S.startTyre);
   $('driver').focus();
   requestAnimationFrame(frame);
 })();

@@ -5,7 +5,8 @@
   const V = { ready: false, camMode: 'chase' };
   let gl = null;
   const FONT = "'Pretendard', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif";
-  const GROUND_Y = -7.6;
+  const TRACK_LOW_Y = T.segs.reduce((low, s) => Math.min(low, s.y), 0);
+  const GROUND_Y = TRACK_LOW_Y - 4;
 
   // 수학 ------------------------------------------------------------------------------
   const mat = () => new Float32Array(16);
@@ -133,18 +134,33 @@
   // 메시 만들기 -------------------------------------------------------------------------
   class Mesh {
     constructor(textured) { this.tex = textured; this.p = []; this.n = []; this.c = []; this.uv = []; }
-    tri(a, b, c, col, ua, ub, uc) {
+    tri(a, b, c, col, ua, ub, uc, normal = null) {
       const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
       const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
-      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      let nx = normal ? normal[0] : uy * vz - uz * vy;
+      let ny = normal ? normal[1] : uz * vx - ux * vz;
+      let nz = normal ? normal[2] : ux * vy - uy * vx;
       const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
       for (const v of [a, b, c]) { this.p.push(v[0], v[1], v[2]); this.n.push(nx, ny, nz); }
       if (this.tex) this.uv.push(...ua, ...ub, ...uc);
       else for (let k = 0; k < 3; k++) this.c.push(col[0], col[1], col[2]);
     }
     quad(a, b, c, d, col, uv) {
-      if (uv) { this.tri(a, b, c, null, uv[0], uv[1], uv[2]); this.tri(a, c, d, null, uv[0], uv[2], uv[3]); }
-      else { this.tri(a, b, c, col); this.tri(a, c, d, col); }
+      const cross = (p, q, r) => {
+        const ux = q[0] - p[0], uy = q[1] - p[1], uz = q[2] - p[2];
+        const vx = r[0] - p[0], vy = r[1] - p[1], vz = r[2] - p[2];
+        return [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+      };
+      const n0 = cross(a, b, c), n1 = cross(a, c, d);
+      let normal = [n0[0] + n1[0], n0[1] + n1[1], n0[2] + n1[2]];
+      if (Math.hypot(...normal) < 1e-8) normal = n0;
+      if (uv) {
+        this.tri(a, b, c, null, uv[0], uv[1], uv[2], normal);
+        this.tri(a, c, d, null, uv[0], uv[2], uv[3], normal);
+      } else {
+        this.tri(a, b, c, col, null, null, null, normal);
+        this.tri(a, c, d, col, null, null, null, normal);
+      }
     }
     // 두 직사각형 단면을 잇는 상자 (z 축 방향). 단면: [z, 반폭, 아래 y, 위 y]
     loft(x0, z0, hw0, ylo0, yhi0, z1, hw1, ylo1, yhi1, col, xs = 1) {
@@ -339,8 +355,11 @@
       }
       const outer = a.runoff ? C.runoff[Math.floor(i / 6) % 2] : C.grass[Math.floor(i / 6) % 2];
       const rightEnd = a.pit ? T.PIT_WALL - 0.3 : T.WALL;
-      strip(a, b, W + T.KERB, rightEnd, -0.01, outer);
-      strip(a, b, -T.WALL, -W - T.KERB, -0.01, outer);
+      // Kerb 가 없는 구간도 도로와 바깥 지면 사이를 반드시 채운다.
+      // 기존에는 양쪽에 KERB 폭만큼 빈 띠가 남아 아래 하늘이 보였다.
+      const shoulder = a.kerb ? W + T.KERB - 0.06 : W - 0.02;
+      strip(a, b, shoulder, rightEnd, -0.01, outer);
+      strip(a, b, -T.WALL, -shoulder, -0.01, outer);
       // 방호벽: 코너는 타이어 벽, 직선은 콘크리트
       const wallCol = a.runoff ? (st ? C.tyreR : C.tyreW) : C.wall;
       const wall = (lat, h) => {
@@ -383,8 +402,9 @@
       strip(a, b, x - 1.3, x + 1.3, 0.02, C.edge);
     }
     // 땅
-    const cx = T.minimap.minX + T.minimap.w / 2, cz = T.minimap.minY + T.minimap.h / 2, R = 4200;
-    lit.quad([cx - R, GROUND_Y, cz - R], [cx + R, GROUND_Y, cz - R], [cx + R, GROUND_Y, cz + R], [cx - R, GROUND_Y, cz + R], C.ground);
+    const cx = T.minimap.minX + T.minimap.w / 2, cz = T.minimap.minY + T.minimap.h / 2, R = 6800;
+    // 위에서 보이는 면의 법선이 +Y 가 되도록 감는다.
+    lit.quad([cx - R, GROUND_Y, cz - R], [cx - R, GROUND_Y, cz + R], [cx + R, GROUND_Y, cz + R], [cx + R, GROUND_Y, cz - R], C.ground);
     return { lit, cx, cz };
   }
 
@@ -582,7 +602,7 @@
 
   // 상태 ------------------------------------------------------------------------------
   const S = {
-    vp: mat(), view: mat(), proj: mat(), m: mat(), cam: { th: 0, x: 0, y: 3, z: 0, init: false }, t: 0,
+    vp: mat(), view: mat(), proj: mat(), m: mat(), cam: { th: 0, x: 0, y: 3, z: 0, fov: 64, init: false }, t: 0,
     particles: [], skids: [], lastSkid: null, cars: new Map(), wheels: {}, flaps: new Map(),
   };
 
@@ -711,6 +731,17 @@
       mul(tmpC, M, tmpB);
       draw(flap, prog, tmpC);
     }
+    if (c.braking) {
+      gl.uniform4fv(prog.u.uTint, [0.36, 0.018, 0.012, 1]);
+      gl.uniform3fv(prog.u.uEmit, [1.25, 0.055, 0.025]);
+      for (const x of [-0.58, 0.58]) {
+        frameMat(tmpB, [0.13, 0, 0], [0, 0.075, 0], [0, 0, 0.045], [x, 0.48, -2.22]);
+        mul(tmpC, M, tmpB);
+        draw(S.unit, prog, tmpC);
+      }
+      gl.uniform4fv(prog.u.uTint, [1, 1, 1, 1]);
+      gl.uniform3fv(prog.u.uEmit, [0, 0, 0]);
+    }
   }
 
   V.draw = (view, dt, opts = {}) => {
@@ -734,7 +765,9 @@
       if (!cam.init || Math.abs(angDiff(view.th, cam.th)) > 2.5) { cam.th = view.th; cam.init = true; }
       cam.th += angDiff(view.th, cam.th) * Math.min(1, dt * 4.5);
       const speed = view.v || 0;
-      fov = Math.min(82, 62 + speed * 0.16 + (view.boost ? 6 : 0));
+      const wantedFov = Math.min(88, 62 + speed * 0.16 + (view.drsOpen ? 3.5 : 0) + (view.boost ? 6.5 : 0));
+      cam.fov += (wantedFov - cam.fov) * Math.min(1, dt * 5.5);
+      fov = cam.fov;
       if (V.camMode === 'tcam') {
         const f = [Math.cos(view.th), 0, Math.sin(view.th)];
         eye = [view.px + f[0] * 0.3, view.py + 1.25, view.pz + f[2] * 0.3];
@@ -813,15 +846,15 @@
     // 차
     const cars = [];
     if (!opts.attract) {
-      for (const b of view.cars || []) if (b.alpha > 0.05) cars.push({ x: b.x, y: b.y, z: b.z, th: b.th, pitch: b.pitch, team: b.team, compound: 'hard', spin: (S.t * b.v) / 0.36, steer: 0, alpha: b.alpha });
-      cars.push({ x: view.px, y: view.py, z: view.pz, th: view.th, pitch: view.pitch, team: view.team || 7, compound: view.compound, spin: view.wheelSpin, steer: view.steer, player: true });
+      for (const b of view.cars || []) if (b.alpha > 0.05) cars.push({ x: b.x, y: b.y, z: b.z, th: b.th, pitch: b.pitch, team: b.team, compound: 'hard', spin: (S.t * b.v) / 0.36, steer: 0, alpha: b.alpha, braking: !!b.braking });
+      cars.push({ x: view.px, y: view.py, z: view.pz, th: view.th, pitch: view.pitch, team: view.team || 7, compound: view.compound, spin: view.wheelSpin, steer: view.steer, player: true, braking: !!view.braking });
     }
     p = useLit();
     for (const c of cars) drawCar(c, p, !!c.player, view);
     // 레인 라이트와 피트 크루
     if (!opts.attract) {
       const M = carMatrix(tmpA, view.px, view.py, view.pz, view.th, view.pitch || 0);
-      const blink = view.pit ? Math.floor(S.t * 6) % 2 === 0 : view.braking;
+      const blink = view.pit && Math.floor(S.t * 6) % 2 === 0;
       if (blink) {
         frameMat(tmpB, [0.16, 0, 0], [0, 0.09, 0], [0, 0, 0.05], [0, 0.32, -2.4]);
         mul(tmpC, M, tmpB);
@@ -882,6 +915,24 @@
   function effects(view, dt, basis) {
     const fxv = [Math.cos(view.th), 0, Math.sin(view.th)], rv = [-fxv[2], 0, fxv[0]];
     const at = (lx, ly, lz) => [view.px + rv[0] * lx + fxv[0] * lz, view.py + ly, view.pz + rv[2] * lx + fxv[2] * lz];
+    // DRS 와 부스트 속도선
+    if ((view.drsOpen || view.boost) && view.v > 28) {
+      const strength = Math.min(1, (view.v - 28) / 35) * (view.boost ? 1 : 0.72);
+      for (let k = 0; k < 18; k++) {
+        const randA = Math.sin(k * 91.17 + 1.7) * 43758.5453;
+        const randB = Math.sin(k * 47.31 + 8.2) * 24634.6345;
+        const a = randA - Math.floor(randA), b = randB - Math.floor(randB);
+        const run = ((S.t * view.v * (view.boost ? 1.8 : 1.35) + k * 13.7) % 72) - 18;
+        const lat = (a - 0.5) * 13;
+        const high = 0.3 + b * 5.2;
+        const len = 1.5 + b * 3.8 + strength * 2.4;
+        const p0 = at(lat, high, run), p1 = at(lat, high, run - len);
+        const width = 0.018 + strength * 0.025;
+        const wr = [basis.r[0] * width, basis.r[1] * width, basis.r[2] * width];
+        fxQuad([p0[0] - wr[0], p0[1] - wr[1], p0[2] - wr[2]], [p0[0] + wr[0], p0[1] + wr[1], p0[2] + wr[2]],
+          [p1[0] + wr[0], p1[1] + wr[1], p1[2] + wr[2]], [p1[0] - wr[0], p1[1] - wr[1], p1[2] - wr[2]], [0.62, 0.82, 1, 0.12 + strength * 0.25]);
+      }
+    }
     // 스키드 마크
     if ((view.slipping || (view.braking && view.v > 30)) && view.v > 6) {
       const rl = at(-0.76, 0.03, -1.85), rr = at(0.76, 0.03, -1.85);
@@ -910,15 +961,26 @@
       const p0 = at((Math.random() < 0.5 ? -1 : 1) * 0.8, 0.2, -2);
       spawn(p0[0], p0[1], p0[2], (Math.random() - 0.5) * 3, 1.2 + Math.random() * 1.6, (Math.random() - 0.5) * 3, 0.9, 0.5, [0.55, 0.43, 0.27, 0.5]);
     }
+    for (const bot of view.cars || []) if (bot.lockup && bot.alpha > 0.05) {
+      const bf = [Math.cos(bot.th), Math.sin(bot.th)], br = [-bf[1], bf[0]];
+      for (const side of [-0.72, 0.72]) {
+        const bx = bot.x + br[0] * side - bf[0] * 1.8;
+        const bz = bot.z + br[1] * side - bf[1] * 1.8;
+        spawn(bx, bot.y + 0.24, bz, -bf[0] * 1.8 + (Math.random() - 0.5), 0.8 + Math.random() * 0.6,
+          -bf[1] * 1.8 + (Math.random() - 0.5), 0.75, 0.48, [0.94, 0.94, 0.94, 0.46]);
+      }
+    }
     if (view.hit) for (let k = 0; k < 8; k++) {
       const p0 = at((Math.random() - 0.5) * 2, 0.3, (Math.random() - 0.5) * 4);
       spawn(p0[0], p0[1], p0[2], (Math.random() - 0.5) * 12, Math.random() * 5, (Math.random() - 0.5) * 12, 0.35, 0.12, [1, 0.8, 0.3, 1], true);
     }
-    if (view.boost) for (let k = 0; k < 4; k++) {
-      const p0 = at((Math.random() - 0.5) * 0.05, 0.46, -2.42 - Math.random() * 0.3);
-      const c = view.n1tro ? [0.72, 0.42, 1, 0.85] : [0.45, 0.75, 1, 0.85];
-      const back = 10 + Math.random() * 6;
-      spawn(p0[0], p0[1], p0[2], -fxv[0] * back + view.v * fxv[0] * 0.9, 0.1, -fxv[2] * back + view.v * fxv[2] * 0.9, 0.12, 0.2, c, true);
+    if (view.boost) for (let k = 0; k < 8; k++) {
+      const side = k % 2 ? -0.18 : 0.18;
+      const p0 = at(side + (Math.random() - 0.5) * 0.05, 0.45, -2.4 - Math.random() * 0.35);
+      const c = view.n1tro ? [0.72, 0.36 + Math.random() * 0.18, 1, 0.9] : [0.36, 0.68 + Math.random() * 0.2, 1, 0.9];
+      const back = 13 + Math.random() * 9;
+      spawn(p0[0], p0[1], p0[2], -fxv[0] * back + view.v * fxv[0] * 0.86, (Math.random() - 0.5) * 0.4,
+        -fxv[2] * back + view.v * fxv[2] * 0.86, 0.1 + Math.random() * 0.07, 0.16 + Math.random() * 0.12, c, true);
     }
     // 입자 갱신 (일반 먼저, 가산 혼합 나중)
     const camR = basis.r, camU = basis.u;

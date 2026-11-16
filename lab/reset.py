@@ -27,11 +27,9 @@ COMPOSE = HERE / "compose.yaml"
 ENV_FILE = HERE / ".env"
 ALPHABET = string.ascii_lowercase + string.digits
 
-# 고정 flag (leetspeak). 참가자가 외워 가도 되게 두었습니다.
-# 대신 설계 서버 토큰과 DB 비밀번호는 매 판 새로 돌립니다. 그래야 앞사람이 알려 준
-# 토큰으로 3단계와 4단계를 건너뛰는 일이 없고, 체인을 직접 걸어야 flag 에 닿습니다.
-# 게임 점수는 flag 문자열 하나가 아니라 4단계 진행 상태로 매기세요.
-FLAG = "TEAM_N1TRO{do_y0u_kn0w_sql_injecti0n}"
+# 외우기 쉬운 본문은 유지하고 짧은 꼬리는 판마다 새로 만듭니다.
+# 앞 판의 flag 를 알아도 다음 판에는 제출할 수 없어야 합니다.
+FLAG_BASE = "TEAM_N1TRO{do_y0u_kn0w_sql_injecti0n"
 
 # 윈도우 콘솔 기본 코덱이 cp949 라서 한글 JSON 이 깨집니다.
 try:
@@ -42,6 +40,10 @@ except Exception:
 
 def rnd(n):
     return "".join(secrets.choice(ALPHABET) for _ in range(n))
+
+
+def make_flag():
+    return FLAG_BASE + "_" + rnd(4) + "}"
 
 
 def compose(*args, timeout=600):
@@ -81,7 +83,7 @@ def main():
                           "stderr": tail(r.stderr)}, ensure_ascii=False))
         return 0 if r.returncode == 0 else 1
 
-    flag = FLAG
+    flag = make_flag()
     token = "dsn_" + rnd(28)
     dbpw = rnd(32)
 
@@ -121,8 +123,8 @@ def main():
             "flag": flag,
             "design_token": token,
             "search_api": "http://127.0.0.1:8099/api/v1/timing/search?q=",
-            "note": "flag 는 고정입니다. 매 판 바뀌는 것은 설계 서버 토큰과 DB 비밀번호입니다. "
-                    "점수는 flag 문자열이 아니라 4단계 진행 상태로 매기세요.",
+            "note": "flag 꼬리와 설계 서버 토큰과 DB 비밀번호는 매 판 바뀝니다. "
+                    "같은 판의 진행 상태와 값을 함께 확인하세요.",
         },
         ensure_ascii=False))
     return 0
