@@ -98,9 +98,19 @@ class Tower:
         return sorted(best.values(), key=key)
 
     def add(self, rec):
-        """기록을 넣고, 부문마다 이 드라이버가 몇 위인지 돌려준다 (그 부문에 해당하지 않으면 None)."""
+        """기록을 넣고, 부문마다 이 드라이버가 몇 위인지 돌려준다 (그 부문에 해당하지 않으면 None).
+
+        같은 판의 중간 기록과 종료 기록은 run_id 로 교체한다. 플래그를 찾은 순간 먼저 저장한 뒤
+        완주 결과를 덧씌워도 디스크에는 한 판이 한 행으로만 남는다.
+        """
         with self.lock:
-            self.records.append(rec)
+            run_id = rec.get("run_id")
+            replace_at = next((i for i, old in enumerate(self.records)
+                               if run_id is not None and old.get("run_id") == run_id), None)
+            if replace_at is None:
+                self.records.append(rec)
+            else:
+                self.records[replace_at] = rec
             self._save()
             out = {}
             for name, (keep, key) in BOARDS.items():
@@ -114,7 +124,14 @@ class Tower:
 
     def payload(self, n=10):
         with self.lock:
-            boards = {name: [dict(r) for r in self._board(name)[:n]] for name in BOARDS}
+            boards = {}
+            for name in BOARDS:
+                rows = []
+                for rec in self._board(name)[:n]:
+                    public = dict(rec)
+                    public.pop("run_id", None)
+                    rows.append(public)
+                boards[name] = rows
             drivers = len({r["driver"] for r in self.records})
         return {"boards": boards, "count": drivers, "now": time.strftime("%H:%M:%S")}
 
@@ -132,23 +149,51 @@ SESSIONS = {}
 LOCK = threading.Lock()
 
 
+def tower_run_id(s):
+    run_id = getattr(s, "tower_run_id", None)
+    if run_id is None:
+        run_id = secrets.token_hex(12)
+        s.tower_run_id = run_id
+    return run_id
+
+
 def settle(s, now):
-    """세션이 끝났으면 타워에 딱 한 번 기록한다. s.lock 을 잡은 상태에서 부른다."""
-    if not s.done or getattr(s, "recorded", False):
+    """플래그는 즉시, 종료 결과는 같은 판에 덧씌워 기록한다. s.lock 을 잡고 부른다."""
+    if not s.done:
+        if s.flag_ms is None or getattr(s, "flag_recorded", False):
+            return
+        chain_done = len(s.chain.found) if s.chain is not None else 0
+        chain_last_ms = None
+        if s.chain is not None and s.chain.found:
+            chain_last_ms = max(0, int((max(s.chain.found.values()) - s.go_at) * 1000))
+        hack_times = [t for t in (max(s.found.values()) if s.found else None, chain_last_ms)
+                      if t is not None]
+        best = min(s.laps.values()) if s.laps else None
+        rec = {"run_id": tower_run_id(s), "driver": s.driver, "points": max(0, s.points()),
+               "found": sorted(s.found), "race_pos": None, "finished": False,
+               "best_ms": best, "clean_ms": s.best_clean_ms, "trap_kmh": s.trap_kmh,
+               "hack_points": max(0, s.points()),
+               "hack_time_ms": max(hack_times) if hack_times else None,
+               "time_ms": s.elapsed_ms(now), "chain_done": chain_done, "flag_ms": s.flag_ms,
+               "finish_ms": None, "at": time.strftime("%H:%M")}
+        TOWER.add(rec)
+        s.flag_recorded = True
         return
-    s.recorded = True
+    if getattr(s, "recorded", False):
+        return
     s.done_at = now
     r = s.result
     ranks = None
     # 체인만 풀고 한 바퀴도 못 돈 참가자도 기록한다. 해킹 예산이 7분 30초라 드문 경우가 아니다.
     if r["found"] or r["laps"] > 0 or r.get("chain_done"):
-        rec = {"driver": s.driver, "points": r["points"], "found": r["found"], "race_pos": r["race_pos"],
+        rec = {"run_id": tower_run_id(s), "driver": s.driver, "points": r["points"], "found": r["found"], "race_pos": r["race_pos"],
                "finished": r["finished"], "best_ms": r["best_ms"], "clean_ms": r["clean_ms"], "trap_kmh": r["trap_kmh"],
                "hack_points": r["hack_points"], "hack_time_ms": r["hack_time_ms"], "time_ms": r["time_ms"],
                "chain_done": r.get("chain_done", 0), "flag_ms": r.get("flag_ms"),
                "finish_ms": r.get("finish_ms"), "at": time.strftime("%H:%M")}
         ranks = TOWER.add(rec)
     r["ranks"] = ranks
+    s.recorded = True
 
 
 def purge(now):

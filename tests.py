@@ -451,10 +451,26 @@ class RaceTests(unittest.TestCase):
         self.assertTrue(out["first"])
         self.assertGreater(out["flag_ms"], 0)
         self.assertEqual(out["chain"]["done"], 4)
+        # 정답을 확인한 요청이 끝나는 즉시 타워와 디스크에 기록한다. 레이스 종료를 기다리지 않는다.
+        immediate = c.req("GET", "/api/tower")[1]["boards"]["flag"]
+        self.assertEqual([(r["driver"], r["flag_ms"]) for r in immediate], [("제출자", out["flag_ms"])])
+        self.assertNotIn("run_id", immediate[0])
+        self.assertEqual(len(server.TOWER.records), 1)
+        reloaded = server.Tower(server.TOWER.path).payload()["boards"]["flag"]
+        self.assertEqual([(r["driver"], r["flag_ms"]) for r in reloaded], [("제출자", out["flag_ms"])])
+        # 같은 값을 다시 제출해도 같은 판의 타워 행을 중복 생성하지 않는다.
+        st, again, _ = c.api("POST", "/api/v1/chain/flag", {"flag": "TEAM_N1TRO{submit_me}"})
+        self.assertEqual(st, 200, again)
+        self.assertTrue(again["accepted"])
+        self.assertFalse(again["first"])
+        self.assertEqual(len(server.TOWER.records), 1)
         # 제출 경로는 처음부터 응답에 실려 나간다 (게임 화면이 아니라 패킷의 단서다)
         self.assertEqual(out["chain"]["flag_submit"]["path"], "/api/v1/chain/flag")
         res = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
         self.assertEqual((res["flag_ms"], res["flag_via"]), (out["flag_ms"], "submit"))
+        self.assertEqual(len(server.TOWER.records), 1)
+        self.assertTrue(server.TOWER.records[0]["run_id"])
+        self.assertNotEqual(server.TOWER.records[0]["run_id"], s.sid)
         board = c.req("GET", "/api/tower")[1]["boards"]["flag"]
         self.assertEqual([(r["driver"], r["flag_ms"]) for r in board], [("제출자", out["flag_ms"])])
 
@@ -488,6 +504,10 @@ class RaceTests(unittest.TestCase):
         auto = s.flag_ms
         self.assertGreater(auto, 0)
         self.assertEqual(s.flag_via, "lab")
+        # 다음 API 응답이 공통 settle 경로를 지나며 자동 검출도 즉시 영속화한다.
+        self.assertEqual(c.api("GET", "/api/v1/teams")[0], 200)
+        board = c.req("GET", "/api/tower")[1]["boards"]["flag"]
+        self.assertEqual([(r["driver"], r["flag_ms"]) for r in board], [("자동", auto)])
         # 뒤늦게 제출해도 그 시각을 덮어쓰지 않는다
         st, out, _ = c.api("POST", "/api/v1/chain/flag", {"flag": "TEAM_N1TRO{auto_one}"})
         self.assertEqual(st, 200, out)
@@ -621,6 +641,25 @@ class RaceTests(unittest.TestCase):
         self.assertEqual([r["driver"] for r in tower["boards"]["finish"]], ["정직"])
         self.assertEqual(tower["boards"]["flag"], [])
         self.assertEqual(tower["count"], 2)
+
+        # 플래그 중간 기록을 가진 판이 정상 완주하면 같은 run_id 행에 완주 결과를 덧씌운다.
+        both = self.race("두부문")
+        both_session = self._arm_flag("두부문", "TEAM_N1TRO{both_boards}", aged=5)
+        both_session.chain.credit("S3", time.monotonic())
+        both.api("POST", "/api/v1/chain/flag", {"flag": "TEAM_N1TRO{both_boards}"})
+        self.assertEqual(len(server.TOWER.records), 3)
+        self._laps(both, "두부문", [(60000, True)] * game.LAPS)
+        both_result = both.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+        self.assertEqual(both_result["finish_ms"], 180000)
+        self.assertEqual(both_result["ranks"]["flag"], {"pos": 1, "best": True})
+        self.assertEqual(both_result["ranks"]["finish"], {"pos": 1, "best": True})
+        self.assertEqual(len(server.TOWER.records), 3)
+        tower = both.req("GET", "/api/tower")[1]
+        self.assertEqual([r["driver"] for r in tower["boards"]["flag"]], ["두부문"])
+        self.assertEqual([r["driver"] for r in tower["boards"]["finish"]], ["두부문", "정직"])
+        reloaded = server.Tower(server.TOWER.path).payload()
+        self.assertEqual([r["driver"] for r in reloaded["boards"]["flag"]], ["두부문"])
+        self.assertEqual([r["driver"] for r in reloaded["boards"]["finish"]], ["두부문", "정직"])
 
     def test_cap_finishes_and_records(self):
         c = self.race("시간초과")
