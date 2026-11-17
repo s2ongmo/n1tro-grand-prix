@@ -446,7 +446,7 @@
         crowd.quad(L(0, 3, -18), L(0, 3, 18), L(-12, 12, 18), L(-12, 12, -18), null, [[0, 1], [3, 1], [3, 0], [0, 0]]);
         box(L, -6, 15.5, 0, 16, 0.6, 38, C.roof);
         for (const z of [-17, 0, 17]) box(L, -12.5, 9, z, 0.5, 12, 0.5, C.post);
-        const uv = atlas.board('stand', 'N1TRO GRAND PRIX', 512, 64, '#f2f2f2', '#111111', '#fd5b0b');
+        const uv = atlas.board('standOwaspSeoul', 'OWASP SEOUL · N1TRO GRAND PRIX', 1024, 96, '#071c2c', '#ffffff', '#0079c2');
         signs.quad(L(1.1, 14.4, -17), L(1.1, 14.4, 17), L(1.1, 16.4, 17), L(1.1, 16.4, -17), null,
           [[uv.u0, uv.v1], [uv.u1, uv.v1], [uv.u1, uv.v0], [uv.u0, uv.v0]]);
       } else if (o.type === 'garage') {
@@ -466,14 +466,19 @@
           const uv = atlas.board('gantry', 'N1TRO', 256, 64, '#111111', '#fd5b0b', null);
           sign(L, uv, -span + 2.2, 7.4, -0.37, 3.6, 0.8, false);
         } else {
-          box(L, 0, 7.6, 0, span * 2 + 1, 1.8, 0.5, hex('#fd5b0b'));
-          const uv = atlas.board('bridge' + o.text, o.text, 1024, 96, '#fd5b0b', '#111111', null);
+          const owasp = o.text.includes('OWASP SEOUL');
+          const bg = owasp ? '#071c2c' : '#fd5b0b', fg = owasp ? '#ffffff' : '#111111';
+          box(L, 0, 7.6, 0, span * 2 + 1, 1.8, 0.5, hex(bg));
+          const uv = atlas.board('bridge' + o.text, o.text, 1024, 96, bg, fg, owasp ? '#0079c2' : null);
           sign(L, uv, 0, 7.6, -0.27, span * 2, 1.6, true);
         }
       } else if (o.type === 'billboard') {
         box(L, -4, 2, 0, 0.3, 4, 0.3, C.post); box(L, 4, 2, 0, 0.3, 4, 0.3, C.post);
         box(L, 0, 5.6, 0.1, 11.4, 3.6, 0.2, C.dark);
-        const uv = atlas.board('ad' + o.text, o.text, 512, 160, '#111111', o.text.includes('N1TRO') ? '#fd5b0b' : '#f6f2ea', '#fd5b0b');
+        const owasp = o.text === 'OWASP SEOUL';
+        const bg = owasp ? '#071c2c' : '#111111';
+        const fg = owasp ? '#ffffff' : o.text.includes('N1TRO') ? '#fd5b0b' : '#f6f2ea';
+        const uv = atlas.board('ad' + o.text, o.text, 512, 160, bg, fg, owasp ? '#0079c2' : '#fd5b0b');
         sign(L, uv, 0, 5.6, -0.02, 11, 3.3, false);
       } else if (o.type === 'board' || o.type === 'drsboard' || o.type === 'sign') {
         const w = o.type === 'board' ? 1.1 : 2.6, h = o.type === 'board' ? 1.5 : 1.3;

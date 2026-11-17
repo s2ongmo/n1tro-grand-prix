@@ -182,7 +182,7 @@
   put(pit.entry - 6, 'sign', PIT_WALL + 0.6, { text: 'PIT IN' });
   put(pit.exit + 6, 'sign', W + 3, { text: 'PIT OUT' });
   put(0, 'gantry', 0);
-  put(110, 'bridge', 0, { text: 'N1TRO GP · OWASP KOREA DAY 2026' });
+  put(110, 'bridge', 0, { text: 'OWASP SEOUL · N1TRO GRAND PRIX' });
   put(mark.back + 70, 'bridge', 0, { text: 'BUG BOUNTY GRAND PRIX' });
   const boards = (corner, side) => [[30, '150'], [20, '100'], [10, '50']].forEach(([d, t]) => put(corner - d, 'board', side * (W + 3.2), { text: t }));
   boards(mark.t1, -1);
@@ -192,7 +192,7 @@
     put(z.det, 'drsboard', W + 3.4, { text: 'DRS DETECTION' });
     put(z.from, 'drsboard', -(W + 3.4), { text: 'DRS' });
   }
-  const ads = ['N1TRO', 'OWASP KOREA DAY', 'BUG BOUNTY', 'N1TRO.ORG', 'HACK THE GRID', 'PATCH YOUR CAR', 'CTF', 'ZERO DAY'];
+  const ads = ['OWASP SEOUL', 'N1TRO', 'BUG BOUNTY', 'OWASP SEOUL', 'N1TRO.ORG', 'HACK THE GRID', 'OWASP SEOUL', 'PATCH YOUR CAR'];
   let a = 0;
   for (const c of ['t1', 't2', 't4', 't5', 't6', 't8', 't10']) {
     const s = segs[mark[c] + 12];
