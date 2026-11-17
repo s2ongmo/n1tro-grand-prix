@@ -120,6 +120,15 @@ class RaceTests(unittest.TestCase):
         st, body, resp = c.req("GET", "/")
         self.assertEqual(st, 200)
         self.assertIn("default-src 'self'", resp.getheader("Content-Security-Policy"))
+        self.assertIn('id="rankopen"', body)
+        self.assertIn('id="rankings"', body)
+        self.assertIn("랭킹 보기", body)
+        st, game_js, _ = c.req("GET", "/game3d.js")
+        self.assertEqual(st, 200)
+        self.assertIn("'/api/tower'", game_js)
+        st, tower, _ = c.req("GET", "/api/tower")
+        self.assertEqual(st, 200)
+        self.assertEqual(sorted(tower["boards"]), ["finish", "flag"])
         for bad in ("/../server.py", "/..%2fserver.py", "/%2e%2e/game.py", "/data/tower.json"):
             self.assertEqual(c.req("GET", bad)[0], 404, bad)
         for page in ("/tower", "/booth"):

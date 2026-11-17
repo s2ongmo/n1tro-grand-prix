@@ -27,6 +27,7 @@
     // 체인 진행판. 서버가 /api/session/state 로 내려 준다. 메뉴의 콘솔·제출 탭을 열지 정할 때만 쓴다.
     chain: null, consoleLog: [], brief: null,
     flag: null,  // 설계도 회수 시각 {at_ms, via, tries}
+    driver: null, rankingsReturn: null,
   };
 
   // 공통 ------------------------------------------------------------------------
@@ -196,6 +197,64 @@
     V.draw({ lights: 0 }, dt, { attract: true, s: S.attractS });
   }
 
+  const RANKING_BOARDS = [
+    { key: 'flag', title: '플래그 제출 랭킹', sub: '출발 신호부터 설계도를 꺼낼 때까지', value: (r) => fmt.lap(r.flag_ms) },
+    { key: 'finish', title: '완주 랭킹', sub: '해킹 없이 3랩을 완주한 총 시간', value: (r) => fmt.lap(r.finish_ms) },
+  ];
+  function mountRankings(box, showTitle = true) {
+    const meta = h('p.ranking-meta.muted', { text: '랭킹을 불러오는 중...' });
+    const grid = h('div.ranking-grid');
+    const refresh = h('button.btn', { type: 'button' }, '새로고침');
+    const load = async () => {
+      refresh.disabled = true;
+      meta.className = 'ranking-meta muted';
+      meta.textContent = '랭킹을 불러오는 중...';
+      grid.replaceChildren(h('p.ranking-loading.muted', { text: '잠시만 기다려 주세요.' }));
+      const r = await net.request('GET', '/api/tower', undefined, { bg: true });
+      refresh.disabled = false;
+      if (!r.ok || !r.data || !r.data.boards) {
+        meta.className = 'ranking-meta err';
+        meta.textContent = '랭킹을 불러오지 못했습니다.';
+        grid.replaceChildren(h('div.ranking-error', null,
+          h('p.muted', { text: '네트워크 연결을 확인하고 다시 시도해 주세요.' }),
+          h('button.btn', { type: 'button', onclick: load }, '다시 시도')));
+        return;
+      }
+      const data = r.data;
+      const current = S.driver || $('driver').value.trim();
+      meta.textContent = `${data.count || 0}명 참가${data.now ? ` · ${data.now} 기준` : ''}`;
+      grid.replaceChildren(...RANKING_BOARDS.map((b) => {
+        const rows = (data.boards[b.key] || []).slice(0, 10);
+        return h(`section.ranking-board.${b.key}`, null,
+          h('header', null, h('div', null, h('h4', { text: b.title }), h('p', { text: b.sub })),
+            h('span', { text: `${rows.length}명` })),
+          h('div.ranking-list', null, ...(rows.length ? rows.map((row, k) =>
+            h(`div.ranking-row.p${Math.min(k + 1, 4)}` + (current && row.driver === current ? '.me' : ''), null,
+              h('span.pos', { text: k + 1 }), h('span.name', { text: row.driver }),
+              h('span.val', { text: b.value(row) }))) :
+            [h('p.ranking-empty.muted', { text: '아직 기록이 없어요.' })])));
+      }));
+    };
+    refresh.addEventListener('click', load);
+    const toolbar = h('div.ranking-toolbar', null,
+      showTitle ? h('div', null, h('h3', { text: '전체 랭킹' }), meta) : meta,
+      refresh);
+    box.replaceChildren(toolbar, grid);
+    load();
+  }
+  function openRankings(opener) {
+    S.rankingsReturn = opener || $('rankopen');
+    $('rankings').hidden = false;
+    mountRankings($('rankbody'), false);
+    $('rankclose').focus();
+  }
+  function closeRankings() {
+    $('rankings').hidden = true;
+    if (S.rankingsReturn && document.contains(S.rankingsReturn)) S.rankingsReturn.focus();
+  }
+  $('rankopen').addEventListener('click', (e) => openRankings(e.currentTarget));
+  $('rankclose').addEventListener('click', closeRankings);
+
   $('entry').addEventListener('submit', async (e) => {
     e.preventDefault();
     audioInit();
@@ -207,6 +266,7 @@
         body: JSON.stringify({ driver: name }), credentials: 'same-origin' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || '출발할 수 없어요.');
+      S.driver = data.driver;
       S.brief = data.briefing;
       if (data.resumed) {        // 새로고침하고 돌아왔다. 브리핑을 다시 보여 주지 않는다.
         $('title').hidden = true;
@@ -628,7 +688,7 @@
     // 의뢰 진행 탭은 없앴다. 숨은 과제를 메뉴가 먼저 말해 버리면 숨긴 의미가 없다.
     // 같은 내용이 /api/session/state 와 /api/v1/chain/board 응답에 그대로 있으므로
     // 패킷을 보는 사람은 그대로 읽는다.
-    const items = [['resume', '계속 달리기'], ['timing', '라이브 타이밍'],
+    const items = [['resume', '계속 달리기'], ['timing', '라이브 타이밍'], ['rankings', '랭킹 보기'],
       ['radio', '팀 무전'], ['rc', '레이스 컨트롤'], ['garage', '차고'], ['shop', '상점']];
     // 2단계를 통과해야 생긴다. 게임 메뉴 안에 있으니 설정상으로도 어색하지 않다.
     if (S.chain && S.chain.shell_unlocked) items.push(['console', '타이밍 서버 콘솔']);
@@ -668,7 +728,9 @@
     // replaceChildren 는 null 을 "null" 텍스트로 넣는다. h() 처럼 빈 값을 걸러 낸다.
     const fill = (...kids) => box.replaceChildren(
       ...kids.flat().filter((k) => k !== null && k !== undefined && k !== false && k !== ''));
-    if (id === 'console') {
+    if (id === 'rankings') {
+      mountRankings(box);
+    } else if (id === 'console') {
       const out = h('pre.console', { text: S.consoleLog.join('\n') || '명령을 입력하고 Enter 를 누르세요.' });
       const input = h('input#cmd', { placeholder: 'sudo -l', spellcheck: 'false', autocomplete: 'off' });
       const run = async () => {
@@ -948,7 +1010,9 @@
         const rk = res.ranks && res.ranks[key];
         return h('div', null, h('small', { text: label }), h('b', { text: value }), h('span', { text: rk ? `타워 ${rk.pos}위${rk.best ? '' : ' (예전 기록이 더 좋음)'}` : '순위 없음' }));
       })),
-      h('button.cta', { type: 'button', onclick: () => location.reload() }, '다음 드라이버')));
+      h('div.result-actions', null,
+        h('button.btn', { type: 'button', onclick: (e) => openRankings(e.currentTarget) }, '전체 랭킹 보기'),
+        h('button.cta', { type: 'button', onclick: () => location.reload() }, '다음 드라이버'))));
     box.hidden = false;
   }
 
@@ -995,7 +1059,10 @@
   addEventListener('keydown', (e) => {
     resumeAudio();
     if (e.ctrlKey && (e.code === 'KeyR' || e.code === 'KeyP')) e.preventDefault();
-    if (e.code === 'Escape') { toggleMenu(); e.preventDefault(); return; }
+    if (e.code === 'Escape') {
+      if (!$('rankings').hidden) closeRankings(); else toggleMenu();
+      e.preventDefault(); return;
+    }
     if (isTyping(e.target)) return;
     if (e.code === 'Enter') {
       if (!$('brief').hidden) { ready(); e.preventDefault(); }
