@@ -20,9 +20,10 @@
   const DRIFT_DRAG_BASE = 5.5;
   const DRIFT_DRAG_SPEED = 0.07;
   const DRIFT_DRAG_SLIP = 0.09;
-  const COMPOUND = { soft: { grip: 1.08, wear: 0.0105, color: '#ff3b30', name: '소프트' },
-    medium: { grip: 1.0, wear: 0.0068, color: '#ffd23f', name: '미디엄' },
-    hard: { grip: 0.93, wear: 0.0047, color: '#f2f2f2', name: '하드' } };
+  // Pace changes rolling/aero resistance, never engine power. Wear makes short stints worthwhile.
+  const COMPOUND = { soft: { grip: 1.12, braking: 1.10, pace: 1.10, wear: 0.060, color: '#ff3b30', name: '소프트' },
+    medium: { grip: 1.0, braking: 1.0, pace: 1.0, wear: 0.030, color: '#ffd23f', name: '미디엄' },
+    hard: { grip: 0.90, braking: 0.90, pace: 0.91, wear: 0.012, color: '#f2f2f2', name: '하드' } };
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
   function topSpeedKmh(car) {
@@ -121,13 +122,14 @@
   // 상태 ----------------------------------------------------------------------------
   const R = {
     mem, COMPOUND, BOT, topSpeedKmh, KMH: 3.6,
-    laps: 4, phase: 'idle', paused: false, raceTime: 0, lightsT: 0, lightsMs: 4000,
+    laps: 3, phase: 'idle', paused: false, raceTime: 0, lightsT: 0, lightsMs: 4000,
     px: 0, pz: 0, py: 0, th: 0, vR: 0, om: 0, steerIn: 0, lat: 0, segI: 0, lastPos: 0,
     offroad: false, kerb: false, shake: 0, hitT: 0, slipping: false, wheelSpin: 0,
     car: { ...BASE_CAR, drs: 'zones', team: 7 }, compound: 'medium', startingCompound: 'medium',
     keys: { up: false, down: false, left: false, right: false, boost: false, drift: false,
       steer: null, throttle: 0, brake: 0 },
-    pit: { request: false, state: null, crewT: 0, stopT: 0 },
+    pit: { request: false, state: null, crewT: 0, stopT: 0, changed: false, counted: false },
+    requiredPitStops: 1, completedPitStops: 0,
     boosting: false, drifting: false, speedGainKmh: 0, effectActive: false, effectShadowV: null, wallContactT: 0,
     ownedN1tro: 0, inDrsZone: false, slip: 0,
     lapTrap: 0, lapTampered: false, tamperFlag: false,
@@ -146,10 +148,67 @@
     const laps = info.laps.map((ms) => ms / 1000);
     const segsT = [tg, Math.max(laps[0] - tg, BOT.lap * 0.8), ...laps.slice(1)];
     return { ...info, slot, d, tg, segsT, lateral: (slot % 2 ? -1 : 1) * (0.4 + Math.random() * 1.2),
+      motion: botMotion(info, s0), compound: COMPOUND[info.starting_compound] ? info.starting_compound : 'medium',
+      pitState: null,
       s: s0, lat: T.gridX(slot), v: 0, progress: -d, lap: 0, dsq: false, dsqT: 0, alpha: 1, penalty: 0, avoid: 0,
       mistakeAt: 18 + Math.random() * 28 + slot * 0.9, mistakeT: 0, mistakeLen: 0, mistakeSide: 1,
       mistakeLat: 0, brakeT: 0, contactT: 0, braking: false, lockup: false,
       x: 0, y: 0, z: 0, th: 0, pitch: 0 };
+  }
+  function botMotion(info, gridS) {
+    const nodes = [];
+    const pitLap = Number(info.pit_lap) || 0;
+    const pitStart = (pitLap - 1) * LEN + T.segs[T.pit.entry].s;
+    const pitEnd = pitLap * LEN + T.segs[T.pit.exit].s;
+    const box = (pitLap - 1) * LEN + T.segs[T.pit.box].s;
+    const add = (p, i, lap) => {
+      const inPit = pitLap > 0 && p >= pitStart && p <= pitEnd;
+      nodes.push({ p, v: inPit ? Math.min(PIT_LIMIT, BOT.v[i]) : BOT.v[i], lap, inPit, hold: 0 });
+      if (pitLap > 0 && Math.abs(p - box) < 0.01) {
+        nodes[nodes.length - 1].v = 0;
+        nodes.push({ p, v: 0, lap, inPit: true, hold: 2.6 });
+      }
+    };
+    const gridI = T.pointAt(gridS).i;
+    for (let i = gridI; i < N; i++) add(T.segs[i].s - LEN, i, 0);
+    for (let lap = 0; lap < info.laps.length; lap++) {
+      for (let i = 0; i < N; i++) add(lap * LEN + T.segs[i].s, i, lap);
+    }
+    add(info.laps.length * LEN, 0, info.laps.length - 1);
+    nodes[0].v = 0;
+    for (let i = nodes.length - 2; i >= 0; i--) {
+      const ds = nodes[i + 1].p - nodes[i].p;
+      nodes[i].v = Math.min(nodes[i].v, Math.sqrt(nodes[i + 1].v ** 2 + 2 * brakeDecel(nodes[i + 1].v, 0.98) * ds));
+    }
+    for (let i = 1; i < nodes.length; i++) {
+      const ds = nodes[i].p - nodes[i - 1].p;
+      nodes[i].v = Math.min(nodes[i].v, Math.sqrt(nodes[i - 1].v ** 2 + 2 * A_START * ds));
+    }
+    let base = 0;
+    nodes[0].base = 0;
+    for (let i = 1; i < nodes.length; i++) {
+      const ds = nodes[i].p - nodes[i - 1].p;
+      base += nodes[i].hold || 2 * ds / Math.max(0.01, nodes[i].v + nodes[i - 1].v);
+      nodes[i].base = base;
+    }
+    let from = 0, scheduled = 0;
+    for (let lap = 0; lap < info.laps.length; lap++) {
+      const endP = (lap + 1) * LEN;
+      let to = from + 1;
+      while (to < nodes.length - 1 && nodes[to].p < endP - 0.001) to++;
+      const duration = Math.max(1, Number(info.laps[lap]) / 1000);
+      const span = nodes[to].base - nodes[from].base;
+      for (let i = from; i <= to; i++) nodes[i].t = scheduled + (nodes[i].base - nodes[from].base) / span * duration;
+      scheduled += duration;
+      from = to;
+    }
+    // Shared Hermite tangents keep velocity continuous at grid line, lap boundaries and box dwell.
+    for (let i = 0; i < nodes.length; i++) {
+      const prev = i ? (nodes[i].p - nodes[i - 1].p) / (nodes[i].t - nodes[i - 1].t) : 0;
+      const next = i < nodes.length - 1 ? (nodes[i + 1].p - nodes[i].p) / (nodes[i + 1].t - nodes[i].t) : prev;
+      nodes[i].velocity = prev <= 0 || next <= 0 ? 0 : 2 * prev * next / (prev + next);
+    }
+    return nodes;
   }
   function flying(lapIdx, tau, dur) {
     const tb = (tau / dur) * BOT.lap;
@@ -164,16 +223,21 @@
     return { p: lapIdx * LEN + T.segs[i].s + f * T.segs[i].len, v: BOT.v[i] * (BOT.lap / dur) };
   }
   function botAt(b, t) {
-    if (t <= 0) return { p: -b.d, v: 0 };
-    if (t < b.tg) return { p: -b.d + 0.5 * A_START * t * t, v: A_START * t };
-    let rest = t - b.tg;
-    for (let k = 1; k < b.segsT.length; k++) {
-      if (rest < b.segsT[k]) return flying(k - 1, rest, b.segsT[k]);
-      rest -= b.segsT[k];
+    const nodes = b.motion;
+    if (t <= 0) return { p: nodes[0].p, v: 0 };
+    const end = nodes[nodes.length - 1];
+    if (t >= end.t) {
+      const u = t - end.t, fade = Math.exp(-u / 3);
+      return { p: end.p + end.velocity * (0.75 * u + 0.75 * (1 - fade)), v: end.velocity * (0.75 + 0.25 * fade) };
     }
-    const cool = b.segsT[b.segsT.length - 1] * 1.25;
-    const n = Math.floor(rest / cool);
-    return flying(R.laps + n, rest - n * cool, cool);
+    let lo = 0, hi = nodes.length - 1;
+    while (lo + 1 < hi) { const mid = (lo + hi) >> 1; if (nodes[mid].t <= t) lo = mid; else hi = mid; }
+    const a = nodes[lo], c = nodes[hi], h = c.t - a.t, u = clamp((t - a.t) / h, 0, 1);
+    const p = (2 * u ** 3 - 3 * u ** 2 + 1) * a.p + (u ** 3 - 2 * u ** 2 + u) * h * a.velocity
+      + (-2 * u ** 3 + 3 * u ** 2) * c.p + (u ** 3 - u ** 2) * h * c.velocity;
+    const v = ((6 * u ** 2 - 6 * u) * a.p + (3 * u ** 2 - 4 * u + 1) * h * a.velocity
+      + (-6 * u ** 2 + 6 * u) * c.p + (3 * u ** 2 - 2 * u) * h * c.velocity) / h;
+    return { p: clamp(p, a.p, c.p), v: Math.max(0, v) };
   }
 
   // 준비 -----------------------------------------------------------------------------
@@ -198,8 +262,16 @@
     const startingCompound = COMPOUND[suppliedCompound] ? suppliedCompound : R.startingCompound;
     R.startingCompound = COMPOUND[startingCompound] ? startingCompound : 'medium';
     R.compound = R.startingCompound;
+    R.requiredPitStops = ready.pit && Number.isInteger(ready.pit.required)
+      ? Math.max(0, ready.pit.required) : R.startingCompound === 'soft' ? 2 : 1;
+    R.completedPitStops = Math.max(0, Number(ready.pit && ready.pit.completed) || 0);
+    R.pit = { request: false, state: null, crewT: 0, stopT: 0, changed: false, counted: false };
+    R.crossedStart = false;
+    R.sectorFlags = [false, false]; R.sectorTimes = [];
+    R.lastLapMs = null; R.bestLapMs = null; R.finishedAt = null;
+    R.lapTrap = 0; R.lapTampered = false; R.steerIn = 0; R.paused = false;
     R.phase = 'lights';
-    R.lightsMs = ready.lights_ms;
+    R.lightsMs = Math.max(0, Number(ready.lights_ms) || 0);
     R.lightsT = 0;
     R.raceTime = 0;
     R.drifting = false;
@@ -214,6 +286,22 @@
     for (const k of ['speed', 'lapMs']) mem.set(k, 0);
     mem.set('lap', 1); mem.set('tyre', 100); mem.set('drs', 0); mem.set('timeScale', 1); mem.set('ers', 100);
     for (const b of R.ai) positionBot(b, 0.016);
+    if (ready.resumed && R.lightsMs <= 0) {
+      if (ready.pit && COMPOUND[ready.pit.compound]) R.compound = ready.pit.compound;
+      const recorded = ready.lap_times || {};
+      let completed = 0;
+      while (recorded[completed + 1] !== undefined && completed < R.laps) completed++;
+      completed = Math.max(completed, Number(ready.completed_laps) || 0);
+      mem.set('lap', Math.min(R.laps, completed + 1));
+      R.phase = 'race'; R.crossedStart = true; R.lapTampered = true;
+      R.raceTime = Math.max(0, Number(ready.elapsed_ms) || 0) / 1000;
+      mem.set('lapMs', Math.max(0, Number(ready.current_lap_ms) || 0));
+      R.lastLapMs = Number(ready.last_lap_ms) || null;
+      R.bestLapMs = Number(ready.best_ms) || null;
+      // Keep the restored car clear of the finish seam and a passing bot's contact length.
+      placeAt(8, 0);
+      if (ready.pit && ready.pit.active_visit) R.resumePitVisit(ready.pit);
+    }
   };
   R.applyCar = (car) => {
     if (!car || typeof car !== 'object') return;
@@ -257,7 +345,7 @@
   R.myProgress = () => {
     const s = mem.get('trackPos');
     if (!R.crossedStart) return s - LEN;
-    return (mem.get('lap') - 1) * LEN + s;
+    return (mem.get('lap') - 1 + (R.phase === 'finished' ? 1 : 0)) * LEN + s;
   };
   function aheadGap() {
     const me = R.myProgress();
@@ -298,10 +386,18 @@
   function positionBot(b, dt) {
     const s = ((b.progress % LEN) + LEN) % LEN;
     const p = T.pointAt(s);
-    const lineLat = R.raceTime < b.tg + 1.5 ? T.gridX(b.slot) : T.line[p.i] + b.lateral + b.mistakeLat;
+    const pitLap = Number(b.pit_lap) || 0;
+    const pitStart = (pitLap - 1) * LEN + T.segs[T.pit.entry].s;
+    const pitEnd = pitLap * LEN + T.segs[T.pit.exit].s;
+    b.pitState = pitLap > 0 && b.progress >= pitStart && b.progress <= pitEnd ? (b.v < 0.5 ? 'crew' : 'lane') : null;
+    if (pitLap > 0 && b.progress > (pitLap - 1) * LEN + T.segs[T.pit.box].s) {
+      b.compound = COMPOUND[b.replacement_compound] ? b.replacement_compound
+        : COMPOUND[b.starting_compound] ? b.starting_compound : 'medium';
+    }
+    const lineLat = b.pitState ? T.PIT_LANE : R.raceTime < b.tg + 1.5 ? T.gridX(b.slot) : T.line[p.i] + b.lateral + b.mistakeLat;
     const prevLat = b.lat;
     b.lat += (lineLat + b.avoid - b.lat) * Math.min(1, dt * 1.6);
-    b.lat = clamp(b.lat, -W + 1.2, W - 1.2);
+    b.lat = clamp(b.lat, -W + 1.2, b.pitState || b.lat > W ? T.PIT_OUT - 1.2 : W - 1.2);
     if (b.dsq) b.lat = Math.min(b.lat + dt * 1.2 * 3, W + 4);
     const dLat = dt > 0 && b.v > 1 ? (b.lat - prevLat) / (b.v * dt) : 0;
     b.s = s;
@@ -317,7 +413,9 @@
     mem.applyFreeze();
     if (R.phase === 'lights') {
       R.lightsT += dtReal * 1000;
-      if (R.lightsT >= R.lightsMs) { R.phase = 'race'; R.raceTime = 0; mem.set('lapMs', 0); emit('go'); }
+      if (R.lightsT + 1e-6 >= R.lightsMs) {
+        R.lightsT = R.lightsMs; R.phase = 'race'; R.raceTime = 0; mem.set('lapMs', 0); emit('go');
+      }
       const launchAxis = clamp(Number(R.keys.throttle) || 0, 0, 1);
       const launchThrottle = Math.max(R.keys.up ? 1 : 0, launchAxis > 0.06 ? launchAxis : 0);
       mem.set('rpm', clamp(mem.get('rpm') + (launchThrottle > 0.08 ? 9000 : -6000) * dtReal, 4000, 12500));
@@ -392,7 +490,7 @@
     } else if (auto) {
       const r = pitAuto(q, vF, dt);
       steerT = r.steer; throttle = r.throttle; brake = r.brake;
-      if (r.stop) vF = 0;
+      if (r.stop) { vF = 0; R.vR = 0; R.om = 0; }
     } else {
       const steerAxis = Number.isFinite(k.steer) ? clamp(k.steer, -1, 1) : 0;
       const padSteer = Math.abs(steerAxis) > 0.08 ? Math.sign(steerAxis) * (Math.abs(steerAxis) - 0.08) / 0.92 : 0;
@@ -405,25 +503,39 @@
     const rate = steerT === 0 || Math.sign(steerT) !== Math.sign(R.steerIn) ? 7 : 3.2;
     R.steerIn += clamp(steerT - R.steerIn, -rate * dt, rate * dt);
 
-    // ERS 부스트
-    R.boosting = !auto && k.boost && ers > 0.5 && throttle && R.phase === 'race';
-    if (R.boosting) ers -= (n1tro ? 14 : 22) * dt;
-    else ers += (brake ? 16 : throttle ? 1.5 : 4) * (n1tro ? 1.6 : 1) * dt;
-    mem.set('ers', clamp(ers, 0, 100));
-
     // 힘
+    if (drsOpen && (brake || !R.drsAvailable())) drsOpen = false;
     const life = mem.get('tyre');
+    const compound = COMPOUND[R.compound] || COMPOUND.medium;
+    const health = clamp(life, 0, 100) / 100;
+    const cliff = health < 0.35 ? 0.55 + 0.45 * health / 0.35 : 1;
+    const tyreGrip = (0.86 + 0.14 * health) * cliff;
+    const tyrePace = compound.pace * (0.92 + 0.08 * health)
+      * (health < 0.35 ? 0.7 + 0.3 * health / 0.35 : 1);
     const surface = R.offroad ? 0.55 : R.kerb ? 0.95 : 1;
     const wing = 1 + 0.03 * (clamp(R.car.front_wing, 1, 5) + clamp(R.car.rear_wing, 1, 5) - 6);
-    const mu = (COMPOUND[R.compound] || COMPOUND.medium).grip * (0.8 + 0.2 * clamp(life, 0, 100) / 100) * surface * (drsOpen ? 0.9 : 1);
+    const mu = compound.grip * tyreGrip * surface * (drsOpen ? 0.9 : 1);
     const aLat = latGrip(vF, mu) * wing;
     R.drifting = !auto && R.phase === 'race' && !!k.drift && vF > 6;
     const baseP = powerW(R.car);
+    const traction = mu * 13 + 2;
+    const extraP = n1tro ? N1TRO_POWER_W : BOOST_POWER_W;
+    const boostMul = n1tro ? N1TRO_SPEED_MUL : BOOST_SPEED_MUL;
+    const unboostedMax = vTop * tyrePace * (drsOpen ? DRS_SPEED_MUL : 1) * (1 + 0.06 * slip);
+    const boostDriveGain = Math.min((baseP + extraP) / (MASS * Math.max(vF, 6)), traction)
+      - Math.min(baseP / (MASS * Math.max(vF, 6)), traction);
+    const boostDragGain = (baseP / (MASS * unboostedMax ** 3)
+      - (baseP + extraP) / (MASS * (unboostedMax * boostMul) ** 3)) * vF * vF;
+    R.boosting = !!(!auto && k.boost && ers > 0.5 && throttle && !brake && !R.drifting
+      && R.phase === 'race' && boostDriveGain + boostDragGain > 0.05);
+    if (R.boosting) ers -= (n1tro ? 14 : 22) * dt;
+    else ers += (brake ? 16 : throttle ? 1.5 : 4) * (n1tro ? 1.6 : 1) * dt;
+    mem.set('ers', clamp(ers, 0, 100));
     const P = baseP + (R.boosting ? (n1tro ? N1TRO_POWER_W : BOOST_POWER_W) : 0);
     const effectSpeedMul = (drsOpen ? DRS_SPEED_MUL : 1) * (R.boosting ? (n1tro ? N1TRO_SPEED_MUL : BOOST_SPEED_MUL) : 1);
-    const vMaxEff = vTop * effectSpeedMul * (1 + 0.06 * slip);
+    const vMaxEff = vTop * tyrePace * effectSpeedMul * (1 + 0.06 * slip);
     const cD = P / (MASS * vMaxEff ** 3);
-    const vMaxBase = vTop * (1 + 0.06 * slip);
+    const vMaxBase = vTop * tyrePace * (1 + 0.06 * slip);
     const cDBase = baseP / (MASS * vMaxBase ** 3);
     const activeDrive = throttle ? Math.min(P / (MASS * Math.max(vF, 6)), mu * 13 + 2) * throttle : 0;
     const effectActive = drsOpen || R.boosting;
@@ -433,20 +545,19 @@
     let a = 0;
     if (throttle) a += activeDrive * (R.drifting ? DRIFT_THROTTLE_MUL : 1);
     a -= cD * vF * vF + 0.25;
-    if (brake) a -= brakeDecel(vF, mu) * brake;
+    if (brake) a -= brakeDecel(vF, mu) * compound.braking * brake;
     else if (!throttle) a -= 1.6;
     if (R.drifting) a -= DRIFT_DRAG_BASE + DRIFT_DRAG_SPEED * vF + DRIFT_DRAG_SLIP * Math.abs(R.vR);
     if (R.offroad) a -= 3 + 0.05 * vF;
     vF = Math.max(0, vF + a * dt);
     if (effectActive && Number.isFinite(R.effectShadowV)) {
       let shadowV = Math.max(0, R.effectShadowV);
-      const muBase = (COMPOUND[R.compound] || COMPOUND.medium).grip
-        * (0.8 + 0.2 * clamp(life, 0, 100) / 100) * surface;
+      const muBase = compound.grip * tyreGrip * surface;
       let shadowA = 0;
       if (throttle) shadowA += Math.min(baseP / (MASS * Math.max(shadowV, 6)), muBase * 13 + 2)
         * throttle * (R.drifting ? DRIFT_THROTTLE_MUL : 1);
       shadowA -= cDBase * shadowV * shadowV + 0.25;
-      if (brake) shadowA -= brakeDecel(shadowV, muBase) * brake;
+      if (brake) shadowA -= brakeDecel(shadowV, muBase) * compound.braking * brake;
       else if (!throttle) shadowA -= 1.6;
       if (R.drifting) shadowA -= DRIFT_DRAG_BASE + DRIFT_DRAG_SPEED * shadowV + DRIFT_DRAG_SLIP * Math.abs(R.vR);
       if (R.offroad) shadowA -= 3 + 0.05 * shadowV;
@@ -520,7 +631,7 @@
     R.bumpT = Math.max(0, (R.bumpT || 0) - dtReal);
     if (!auto) {
       for (const b of R.ai) {
-        if (b.dsq || b.alpha < 0.5) continue;
+        if (b.dsq || b.alpha < 0.5 || b.pitState) continue;
         const bfx = Math.cos(b.th), bfz = Math.sin(b.th);
         const dx = R.px - b.x, dz = R.pz - b.z;
         const dl = dx * bfx + dz * bfz, dr = dx * -bfz + dz * bfx;
@@ -627,6 +738,11 @@
     const valid = R.sectorFlags[0] && R.sectorFlags[1];
     R.sectorFlags = [false, false];
     if (!valid) { mem.set('lapMs', 0); emit('invalid', { lap }); return; }
+    if (lap >= R.laps && R.completedPitStops < R.requiredPitStops) {
+      R.pit.request = true;
+      emit('pitrequired', R.pitStatus());
+      return;
+    }
     const sectors = [R.sectorTimes[0], R.sectorTimes[1] - R.sectorTimes[0], ms - R.sectorTimes[1]];
     R.lastLapMs = ms;
     R.bestLapMs = R.bestLapMs === null ? ms : Math.min(R.bestLapMs, ms);
@@ -660,7 +776,12 @@
     } else if (p.state === 'crew') {
       out.stop = true;
       p.crewT += dt;
-      if (p.crewT >= p.stopT) { p.state = 'out'; emit('pitgo'); }
+      if (p.crewT >= p.stopT) {
+        p.state = 'out';
+        if (p.changed && !p.counted) { R.completedPitStops++; p.counted = true; }
+        emit('pitgo', { compound: p.changed ? R.compound : null, changed: p.changed,
+          completed: R.completedPitStops, required: R.requiredPitStops, pit: R.pitStatus() });
+      }
     } else if (p.state === 'merge') {
       out.steer = steerToward(look, 3, 2.4);
       out.throttle = true;
@@ -669,17 +790,37 @@
     return out;
   }
   R.pitEnter = () => {
-    if (R.pit.request && !R.pit.state && R.phase === 'race') {
+    const remaining = Math.max(0, R.requiredPitStops - R.completedPitStops);
+    const forced = remaining > 0 && remaining >= Math.max(0, R.laps - mem.get('lap'));
+    if ((R.pit.request || forced) && !R.pit.state && R.phase === 'race') {
       const d = T.segs[T.pit.entry].s - mem.get('trackPos');
-      if (d > -8 && d < 4) { R.pit.request = false; R.pit.state = 'in'; emit('pitin'); }
+      if (d > -8 && d < 4) {
+        R.pit.request = false; R.pit.state = 'in'; R.pit.changed = false; R.pit.counted = false;
+        emit('pitin', { forced, ...R.pitStatus() });
+      }
     }
   };
-  R.pitRelease = (compound) => {
+  R.pitStatus = () => ({ required: R.requiredPitStops, completed: R.completedPitStops,
+    remaining: Math.max(0, R.requiredPitStops - R.completedPitStops),
+    satisfied: R.completedPitStops >= R.requiredPitStops, starting_compound: R.startingCompound });
+  R.resumePitVisit = (pit) => {
+    placeAt(T.segs[T.pit.box].s, T.PIT_LANE);
+    R.phase = 'race'; R.crossedStart = true; R.sectorFlags = [true, true];
+    R.pit = { request: false, state: 'stopped', crewT: 0, stopT: 0, changed: false, counted: false };
+    if (COMPOUND[pit.compound]) R.compound = pit.compound;
+    if (COMPOUND[pit.service_compound]) R.compound = pit.service_compound;
+    mem.set('speed', 0); R.vR = 0; R.om = 0;
+  };
+  R.pitRelease = (compound, options = {}) => {
     if (R.pit.state !== 'stopped') return;
-    if (compound) R.fitTyres(compound);
+    const changed = !!COMPOUND[compound];
+    if (changed && !options.resumed) R.fitTyres(compound);
+    else if (changed) R.compound = compound;
+    R.pit.changed = changed; R.pit.counted = false;
     R.pit.state = 'crew';
     R.pit.crewT = 0;
-    R.pit.stopT = compound ? 2.2 + Math.random() * 0.8 : 0.6;
+    R.pit.stopT = options.resumed && Number.isFinite(options.remainingMs)
+      ? Math.max(0, options.remainingMs / 1000) : changed ? 2.2 + Math.random() * 0.8 : 0.6;
   };
 
   R.position = () => {
@@ -701,12 +842,16 @@
   R.penalize = (car, seconds) => { const b = R.ai.find((x) => x.car === car); if (b) b.penalty = seconds; };
 
   R.step = (dt) => {
-    // 출발 신호는 서버 시계에 묶여 있어서 일시정지와 상관없이 흐른다
-    if (R.paused && R.phase !== 'lights') { mem.applyFreeze(); return; }
-    const steps = Math.min(8, Math.max(1, Math.ceil(dt / (1 / 120))));
-    const h = Math.min(dt, 0.1) / steps;
-    for (let n = 0; n < steps; n++) step(h);
-    R.pitEnter();
+    if (!Number.isFinite(dt) || dt <= 0) return;
+    let remaining = dt;
+    // Every elapsed second is consumed; only the physics integration step is bounded.
+    while (remaining > 1e-9) {
+      if (R.paused && R.phase !== 'lights') { mem.applyFreeze(); return; }
+      const h = Math.min(remaining, 1 / 120);
+      step(h);
+      R.pitEnter();
+      remaining -= h;
+    }
   };
 
   R.view = () => {
@@ -716,7 +861,8 @@
       n1tro: R.ownedN1tro > 0, offroad: R.offroad,
       shake: R.shake, hit: R.hitT > 0, braking: (R.keys.down || Number(R.keys.brake) > 0.08) && v > 15,
       slipping: R.slipping, wheelSpin: R.wheelSpin,
-      pit: R.pit.state, crew: R.pit.state === 'crew' ? R.pit.crewT / R.pit.stopT : R.pit.state === 'stopped' ? 0 : null,
+      pit: R.pit.state, crew: R.pit.state === 'crew' ? R.pit.stopT > 0 ? R.pit.crewT / R.pit.stopT : 1 : R.pit.state === 'stopped' ? 0 : null,
+      pitStatus: R.pitStatus(),
       lights: R.phase === 'lights' ? Math.min(5, Math.floor(R.lightsT / 800) + 1) : R.phase === 'idle' ? 0 : -1,
       cars: R.ai, compound: R.compound, team: R.car.team, flag: R.phase === 'finished', vR: R.vR };
   };

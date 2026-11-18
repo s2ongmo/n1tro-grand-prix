@@ -17,13 +17,16 @@
   ];
   const S = {
     started: false, racing: false, since: 0, director: false, menu: false, pit: false, done: false, result: null,
-    shop: null, car: null, rc: [], rcSeen: 0, radio: [], radioSeen: new Set(), remaining: null, lastFrame: 0,
+    shop: null, car: null, rc: [], rcSeen: 0, radio: [], radioSeen: new Set(), remaining: null, remainingAt: null, lastFrame: 0,
     attractZ: 0, hudT: 0, bestSector: [Infinity, Infinity, Infinity], sectorCol: ['', '', ''], polls: [], sound: true,
     lastLapMs: null, bestLapMs: null, serverBest: null, keyHintT: 0, finishing: false,
     lastPos: null, finalLapShown: false, lapDeltaMs: null, currentTrace: [], bestTrace: null, traceLap: 1,
-    podiumShown: false, podiumShowing: false, resultRendered: false, startTyre: 'medium',
-    pendingLaps: new Set(), positionCandidate: null, positionCandidateT: 0, positionBannerCooldown: 0,
+    podiumShown: false, podiumShowing: false, resultRendered: false, startTyre: 'medium', resumeExcludedLap: null,
+    pendingLaps: new Set(), failedLaps: new Map(), finishRequestBusy: false, statePolling: false,
+    positionCandidate: null, positionCandidateT: 0, positionBannerCooldown: 0,
     keyboard: Object.create(null), gamepad: null, padDrs: false,
+    garageView: null, garageDraft: null, garageSaving: false, garageNotice: '', shopDraw: null, shopBusy: false,
+    pitRules: null, pitVisit: null, pitView: null, pitSequence: 0, pitCompleteBusy: false, pitAwaitingAck: false, pitWarnedLap: null,
     // 체인 진행판. 서버가 /api/session/state 로 내려 준다. 메뉴의 콘솔·제출 탭을 열지 정할 때만 쓴다.
     chain: null, consoleLog: [], brief: null,
     flag: null,  // 설계도 회수 시각 {at_ms, via, tries}
@@ -66,6 +69,81 @@
     rcTimer = setTimeout(() => { el.hidden = true; }, 6500);
   }
   const isTyping = (el) => el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+  const nowMs = () => performance.now();
+  function setRemaining(ms) {
+    if (!Number.isFinite(ms)) return;
+    S.remaining = Math.max(0, ms);
+    S.remainingAt = nowMs();
+  }
+  function remainingMs() {
+    return S.remaining === null ? 600000 : Math.max(0, S.remaining - Math.max(0, nowMs() - S.remainingAt));
+  }
+  function requiredStops(compound) { return compound === 'soft' ? 2 : 1; }
+  function pitStatus() {
+    const required = S.pitRules ? S.pitRules.required : Number(R.requiredPitStops) || requiredStops(S.startTyre);
+    const completed = S.pitRules ? S.pitRules.completed : Number(R.completedPitStops) || 0;
+    return { required, completed, remaining: Math.max(0, required - completed) };
+  }
+  function applyPit(pit) {
+    if (!pit || !Number.isInteger(pit.required) || !Number.isInteger(pit.completed)) return;
+    // 늦게 도착한 조회 응답이 방금 확인된 교체 횟수를 되돌리지 않게 한다.
+    const completed = Math.max(S.pitRules ? S.pitRules.completed : 0, pit.completed);
+    S.pitRules = { ...pit, completed, remaining: Math.max(0, pit.required - completed), satisfied: completed >= pit.required };
+    R.requiredPitStops = pit.required;
+    R.completedPitStops = completed;
+    // 장착 응답만 유실돼도 같은 방문의 조회 응답으로 복구한다. 이전 방문의 지연 응답은 무시한다.
+    if (S.pitView && pit.active_visit && pit.active_visit === S.pitVisit && R.COMPOUND[pit.service_compound]) {
+      S.pitView.fitted = pit.service_compound;
+      if (Number.isFinite(pit.service_remaining_ms)) {
+        S.pitView.remainingServiceMs = Number.isFinite(S.pitView.remainingServiceMs)
+          ? Math.min(S.pitView.remainingServiceMs, pit.service_remaining_ms) : pit.service_remaining_ms;
+      }
+    }
+    if (S.pitView && S.pitView.refresh) S.pitView.refresh();
+  }
+  const responseDetail = (r, fallback) => r.data && r.data.detail ? r.data.detail : fallback;
+  async function sessionRequest(path, body, timeoutMs = 10000) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(path, { method: body === undefined ? 'GET' : 'POST',
+        headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+      return { res, data: await res.json() };
+    } finally { clearTimeout(timeout); }
+  }
+  async function raceRequest(path, body) {
+    let result = { ok: false, status: 0, data: null };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let timer;
+      try {
+        result = await Promise.race([
+          net.request('POST', path, body),
+          new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, status: 0, data: null }), 8000); }),
+        ]);
+      } catch (e) { result = { ok: false, status: 0, data: null }; }
+      finally { clearTimeout(timer); }
+      if (result.ok || (result.status > 0 && result.status < 500 && result.status !== 429
+          && !(result.data && result.data.error === 'pit_service_pending'))) return result;
+      if (attempt < 2) {
+        const delay = result.data && Number(result.data.retry_after_ms);
+        await new Promise((resolve) => setTimeout(resolve, Number.isFinite(delay) ? Math.min(2500, Math.max(100, delay + 50)) : 350 * (attempt + 1)));
+      }
+    }
+    return result;
+  }
+  function mayResumeDriving() { return !S.done && !S.finishing && !S.menu && !S.pit && !S.pitAwaitingAck && document.hasFocus(); }
+  function updateDrivingPause() {
+    const resume = mayResumeDriving();
+    if (R.paused && resume) {
+      const now = nowMs();
+      // 출발 신호만 실제 시간에 맞추고, 정지해 있던 시간을 주행으로 따라잡지는 않는다.
+      if (R.phase === 'lights' && S.lastFrame) R.step(Math.max(0, (now - S.lastFrame) / 1000));
+      S.lastFrame = now;
+    }
+    R.paused = !resume;
+  }
 
   // 소리 -------------------------------------------------------------------------
   const audio = {
@@ -262,9 +340,7 @@
     const btn = e.submitter || $('entry').querySelector('button');
     btn.disabled = true;
     try {
-      const res = await fetch('/api/session/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ driver: name }), credentials: 'same-origin' });
-      const data = await res.json();
+      const { res, data } = await sessionRequest('/api/session/start', { driver: name });
       if (!res.ok) throw new Error(data.detail || '출발할 수 없어요.');
       S.driver = data.driver;
       S.brief = data.briefing;
@@ -302,6 +378,8 @@
       button.setAttribute('aria-pressed', button.dataset.compound === compound ? 'true' : 'false');
     });
     if (typeof R.selectStartingTyre === 'function') R.selectStartingTyre(compound);
+    const traits = { soft: '빠른 대신 마모가 빠릅니다', medium: '속도와 수명의 균형을 맞춥니다', hard: '속도는 낮지만 오래 버팁니다' };
+    $('tyrestrategy').textContent = `${R.COMPOUND[compound].name} 출발 · ${traits[compound]}. 타이어 교체 ${requiredStops(compound)}회 필수. P로 미리 요청할 수 있고, 필수 정차는 마지막 기회에 자동 예약됩니다.`;
   }
 
   async function ready() {
@@ -309,19 +387,27 @@
     S.started = true;
     $('ready').disabled = true;
     try {
-      const res = await fetch('/api/session/ready', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: '{}', credentials: 'same-origin' });
-      const data = await res.json();
+      // 첫 출발은 격리 랩 준비를 기다릴 수 있다. 서버가 안내한 대기 예산을 넘기지는 않는다.
+      const { res, data } = await sessionRequest('/api/session/ready', { starting_compound: S.startTyre }, 100000);
       if (!res.ok) throw new Error(data.detail || '출발할 수 없어요.');
       net.setToken(data.token);
       const teams = DEFAULT_TEAMS.map((t) => ({ ...t }));
       for (const a of data.ai) Object.assign(teams.find((t) => t.team === a.team), { color: a.color, accent: a.accent, car: a.car, name: a.name });
       V.setTeams(teams);
-      if (!data.resumed && typeof R.selectStartingTyre === 'function') R.selectStartingTyre(S.startTyre);
+      S.startTyre = R.COMPOUND[data.starting_compound] ? data.starting_compound : S.startTyre;
+      if (typeof R.selectStartingTyre === 'function') R.selectStartingTyre(S.startTyre);
       R.setup(data);
+      applyPit(data.pit);
+      setRemaining(Number.isFinite(data.remaining_ms) ? data.remaining_ms : data.cap_ms + (data.lights_ms || 0));
+      S.lastLapMs = data.last_lap_ms ?? null;
+      S.bestLapMs = data.best_ms ?? null;
+      S.traceLap = R.mem.get('lap');
+      const completedOnResume = data.resumed && Number(data.completed_laps) >= data.laps && data.pit && data.pit.satisfied;
+      S.resumeExcludedLap = data.resumed && !completedOnResume && !(data.lights_ms > 0) ? R.mem.get('lap') : null;
       S.car = data.car;
       S.shop = { wallet: data.wallet, owned: data.owned, items: [] };
       S.racing = true;
+      updateDrivingPause();
       $('brief').hidden = true;
       $('hud').hidden = false;
       buildTower();
@@ -329,9 +415,12 @@
       S.keyHintT = 18;
       startPolls();
       refresh('shop');
+      if (completedOnResume) { await finishRace('flag'); return; }
+      if (data.resumed && data.pit && data.pit.active_visit) openPit(data.pit);
       if (data.resumed) {
         banner('판이 이어집니다', 'yellow', 3000);
         toast(`남은 시간 ${Math.floor(data.cap_ms / 60000)}분 ${Math.round(data.cap_ms % 60000 / 1000)}초. 진행 상황은 그대로입니다.`, 'ok');
+        if (S.resumeExcludedLap !== null) toast(`주행 복구로 현재 ${S.resumeExcludedLap}랩은 완주 랭킹에서 제외됩니다. 레이스 순위와 포인트는 계속 집계됩니다.`);
       }
     } catch (err) {
       S.started = false;
@@ -368,10 +457,13 @@
       }
       return;
     }
-    if (path === '/api/v1/garage/car') { S.car = d; R.applyCar(d); if (S.menu && S.panel === 'garage') panel('garage'); }
+    if (d.pit) applyPit(d.pit);
+    if (path === '/api/v1/garage/car') { S.car = d; R.applyCar(d); if (S.garageView) S.garageView.refresh(); }
     else if (path === '/api/v1/shop' || path === '/api/v1/shop/order' || path === '/api/v1/pit/tyres') {
       S.shop = { ...S.shop, ...d };
       R.applyShop(d);
+      if (S.shopDraw) S.shopDraw();
+      if (S.pitView && S.pitView.refresh) S.pitView.refresh();
     } else if (path === '/api/v1/me') setDirector(d.role === 'race_control');
     else if (path === '/api/v1/teams/7/radio') {
       for (const m of d.messages || []) {
@@ -393,11 +485,13 @@
   });
 
   async function pollState() {
+    if (S.statePolling || S.done) return;
+    S.statePolling = true;
     try {
-      const res = await fetch(`/api/session/state?since=${S.since}`, { credentials: 'same-origin', cache: 'no-store' });
+      const { res, data: st } = await sessionRequest(`/api/session/state?since=${S.since}`, undefined, 5000);
       if (!res.ok) return;
-      const st = await res.json();
-      S.remaining = st.remaining_ms;
+      setRemaining(st.remaining_ms);
+      applyPit(st.pit);
       const hadDone = (S.chain && S.chain.done) || 0;
       S.chain = st.chain || null;
       S.flag = st.flag || S.flag;
@@ -415,6 +509,7 @@
       if (S.menu && S.chain && S.chain.done !== hadDone) buildMenu();
       if (st.done && !S.done) showResult(st.result);
     } catch (e) { /* 다음 주기에 다시 */ }
+    finally { S.statePolling = false; }
   }
 
   function setDirector(on) {
@@ -442,8 +537,9 @@
     else if (type === 'bump') contactSound();
     else if (type === 'pitreq') banner(d.on ? 'BOX BOX · 이번 랩 피트 인' : '피트 인 취소', d.on ? 'yellow' : '', 1800);
     else if (type === 'pitin') banner('피트 레인 · 속도 제한 80 km/h', 'yellow', 2200);
+    else if (type === 'pitrequired') banner(`필수 타이어 교체 ${Math.max(1, Number(d.remaining) || pitStatus().remaining)}회 남음 · 피트로 들어가세요`, 'yellow', 3600);
     else if (type === 'pitstop') openPit();
-    else if (type === 'pitgo') { banner('GO GO GO', 'green', 1200); beep(990, 0.12); }
+    else if (type === 'pitgo') completePit(d);
     else if (type === 'flag') chequered();
   });
 
@@ -465,20 +561,14 @@
     S.pendingLaps.add(task);
     try {
       const r = await task;
-      if (r.ok && r.data) S.serverBest = r.data.best_ms;
-      else toast(`LAP ${d.lap} 기록을 서버에 보내지 못했습니다.`, 'bad');
+      if (r.ok && r.data) { S.serverBest = r.data.best_ms; S.failedLaps.delete(d.lap); }
+      else { S.failedLaps.set(d.lap, payload); toast(`LAP ${d.lap} 기록을 서버에 보내지 못했습니다. 종료 전에 다시 확인합니다.`, 'bad'); }
     } finally {
       S.pendingLaps.delete(task);
     }
   }
   async function postLap(payload) {
-    let result = { ok: false, status: 0, data: null };
-    for (let attempt = 0; attempt < 3; attempt++) {
-      result = await net.request('POST', '/api/v1/laps', payload);
-      if (result.ok) return result;
-      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
-    }
-    return result;
+    return raceRequest('/api/v1/laps', payload);
   }
   function formatDelta(ms) {
     if (!Number.isFinite(ms)) return '--';
@@ -521,33 +611,50 @@
     setTimeout(finishRace, 900, 'flag');
   }
   async function finishRace(reason) {
-    const pending = [...S.pendingLaps];
-    if (pending.length) {
-      await Promise.race([
-        Promise.allSettled(pending),
-        new Promise((resolve) => setTimeout(resolve, 5000)),
-      ]);
-    }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const res = await fetch('/api/session/finish', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reason }), credentials: 'same-origin' });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `결과 오류 ${res.status}`);
-        showResult(data);
-        return;
-      } catch (e) {
-        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+    if (S.done || S.finishRequestBusy) return;
+    S.finishing = true;
+    S.finishRequestBusy = true;
+    R.paused = true;
+    const box = $('result');
+    const out = h('p.muted', { role: 'status', text: '랩 기록을 확인하고 있습니다...' });
+    const retry = h('button.cta', { type: 'button', hidden: true, onclick: () => finishRace(reason) }, '기록 확인 다시 시도');
+    box.replaceChildren(h('div.resultcard', null, h('h2', { text: '레이스 기록 확인' }), out, retry));
+    box.hidden = false;
+    try {
+      // 업로드는 각각 제한 시간이 있다. 마지막 랩보다 먼저 결과를 확정하지 않는다.
+      await Promise.allSettled([...S.pendingLaps]);
+      if (S.done) return;
+      for (const [lap, payload] of [...S.failedLaps]) {
+        const r = await postLap(payload);
+        if (r.ok && r.data) S.failedLaps.delete(lap);
       }
+      if (S.failedLaps.size) {
+        out.textContent = '아직 전송되지 않은 랩이 있습니다. 연결을 확인하고 다시 시도하세요.';
+        retry.hidden = false;
+        return;
+      }
+      out.textContent = '결과를 확정하고 있습니다...';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const { res, data } = await sessionRequest('/api/session/finish', { reason });
+          if (!res.ok) throw new Error(data.detail || `결과 오류 ${res.status}`);
+          if (!S.done) showResult(data);
+          return;
+        } catch (e) {
+          if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+        }
+      }
+      out.textContent = '결과를 받지 못했습니다. 다시 시도하면 같은 기록으로 확인합니다.';
+      retry.hidden = false;
+    } finally {
+      S.finishRequestBusy = false;
     }
-    S.finishing = false;
-    toast('결과를 받지 못했어요. 잠시 뒤 다시 시도해 주세요.', 'bad');
   }
 
   // HUD -----------------------------------------------------------------------------
   function buildTower() {
     const el = $('tower');
-    el.replaceChildren(h('div.thead', null, h('b#lapno', { text: 'LAP 1/4' })));
+    el.replaceChildren(h('div.thead', null, h('b#lapno', { text: `LAP 1/${R.laps || 3}` })));
     S.towerRows = [];
     for (let k = 0; k < 10; k++) {
       const row = h('div.trow', null, h('span.pos'), h('i.bar'), h('span.code'), h('span.gap'));
@@ -612,8 +719,22 @@
     const liveDelta = reference === null || lap <= 1 ? null : mem.get('lapMs') - reference;
     $('lapdelta').textContent = liveDelta === null ? '--' : formatDelta(liveDelta);
     $('lapdelta').className = liveDelta === null ? '' : liveDelta <= 0 ? 'gain' : 'loss';
-    $('remain').textContent = S.remaining === null ? '7:00' : fmt.clock(S.remaining);
-    $('remain').classList.toggle('hurry', S.remaining !== null && S.remaining < 60000);
+    const remaining = remainingMs();
+    $('remain').textContent = fmt.clock(remaining);
+    $('remain').classList.toggle('hurry', remaining < 60000);
+    $('menuremain').textContent = fmt.clock(remaining);
+    const pitClock = $('pitremain');
+    if (pitClock) pitClock.textContent = fmt.clock(remaining);
+    const pit = pitStatus();
+    $('pitstatus').textContent = `${pit.completed}/${pit.required}회`;
+    $('pitstatus').classList.toggle('complete', pit.remaining === 0);
+    const lastChance = pit.remaining > 0 && pit.remaining >= Math.max(1, R.laps - lap);
+    $('pitnote').textContent = pit.remaining === 0 ? '필수 교체 완료' : lastChance ? `이번 랩 피트 필수 · ${pit.remaining}회 남음` : `타이어 교체 ${pit.remaining}회 남음 · P 요청`;
+    $('pitnote').classList.toggle('urgent', lastChance);
+    if (lastChance && S.pitWarnedLap !== lap && R.phase === 'race' && !R.pit.state) {
+      S.pitWarnedLap = lap;
+      banner('이번 랩 피트 필수 · 진입을 준비하세요', 'yellow', 3400);
+    }
     $('credits').textContent = mem.get('credits').toLocaleString('ko-KR');
     const cur = R.sectorFlags[0] ? (R.sectorFlags[1] ? 2 : 1) : 0;
     S.secEls.forEach((el, k) => { el.className = k < cur ? S.sectorCol[k] : k === cur ? 'now' : ''; });
@@ -675,10 +796,10 @@
   // 메뉴 (ESC) ---------------------------------------------------------------------
   function toggleMenu(force) {
     const open = force === undefined ? !S.menu : force;
-    if (S.pit || S.done || !S.racing) return;
+    if (S.pit || S.finishing || S.done || !S.racing) return;
     S.menu = open;
     $('menu').hidden = !open;
-    R.paused = open || !document.hasFocus();
+    updateDrivingPause();
     if (open) { buildMenu(); panel(S.panel || 'timing'); } else $('view').focus();
   }
   const CONSOLE_QUICK = ['sudo -l', 'id', 'cat /var/lib/postgresql/MAINTENANCE.txt',
@@ -723,6 +844,8 @@
 
   function panel(id) {
     S.panel = id;
+    S.shopDraw = null;
+    if (id !== 'garage') S.garageView = null;
     buildMenu();
     const box = $('menupanel');
     // replaceChildren 는 null 을 "null" 텍스트로 넣는다. h() 처럼 빈 값을 걸러 낸다.
@@ -769,7 +892,7 @@
         out.className = 'muted';
         out.textContent = '확인 중...';
         const r = await net.request('POST', '/api/v1/chain/flag', { flag });
-        if (!r.ok || !r.data) {
+        if ((!r.ok || !r.data) && view.fitted !== compound) {
           out.className = 'err';
           out.textContent = (r.data && (r.data.detail || r.data.error)) || `제출 실패 (${r.status})`;
           return;
@@ -847,28 +970,7 @@
         h('h4', { text: '스튜어드에게 이의 제기' }),
         h('div.searchrow', null, sel, reason, h('button.btn', { type: 'button', onclick: send }, '보내기')), out);
     } else if (id === 'garage') {
-      const car = S.car || {};
-      const pick = { front_wing: car.front_wing || 3, rear_wing: car.rear_wing || 3 };
-      const row = (key, label) => h('div.wing', null, h('span', { text: label }), h('div.seg', null,
-        ...[1, 2, 3, 4, 5].map((n) => h('button' + (pick[key] === n ? '.on' : ''), { type: 'button', onclick: (e) => {
-          pick[key] = n; [...e.target.parentNode.children].forEach((b, k) => b.classList.toggle('on', k + 1 === n));
-        } }, String(n)))));
-      const out = h('p.muted');
-      const apply = async () => {
-        const r = await net.request('PATCH', '/api/v1/garage/car', { front_wing: pick.front_wing, rear_wing: pick.rear_wing });
-        out.textContent = r.ok ? '세팅을 적용했어요.' : `적용 실패 (${r.status})`;
-      };
-      const label = { standard: '표준', eco: '절약', overtake: '오버테이크' };
-      const drsLabel = { zones: 'DRS 구간에서만', always: '항상', off: '끔' };
-      fill(h('h3', { text: '차고 · 차량 세팅' }),
-        h('div.stats', null,
-          h('div', null, h('small', { text: '최고 속도' }), h('b', { text: `${Math.round(R.mem.get('topSpeed'))} km/h` })),
-          h('div', null, h('small', { text: '엔진 출력' }), h('b', { text: `${car.power_kw ?? '-'} kW` })),
-          h('div', null, h('small', { text: '엔진 모드' }), h('b', { text: label[car.engine_map] || String(car.engine_map ?? '-') })),
-          h('div', null, h('small', { text: 'DRS' }), h('b', { text: drsLabel[car.drs] || String(car.drs ?? '-') }))),
-        row('front_wing', '프런트 윙 (그립)'), row('rear_wing', '리어 윙 (낮을수록 직선이 빠름)'),
-        h('button.cta', { type: 'button', onclick: apply }, '세팅 적용'), out,
-        h('p.muted', { text: '엔진 출력과 엔진 모드는 FIA 규정으로 고정되어 있습니다.' }));
+      garagePanel(fill);
     } else if (id === 'shop') {
       shopPanel(box);
     } else if (id === 'director') {
@@ -886,6 +988,71 @@
     }
   }
 
+  function garagePanel(fill) {
+    const car = S.car || {};
+    if (!S.garageDraft) S.garageDraft = { front_wing: car.front_wing || 3, rear_wing: car.rear_wing || 3, dirty: false };
+    const pick = S.garageDraft;
+    const controls = [];
+    const out = h('p.muted', { role: 'status' });
+    const stats = Object.fromEntries(['speed', 'power', 'mode', 'drs'].map((name) => [name, h('b')]));
+    const view = { refresh };
+    const row = (key, label) => h('div.wing', null, h('span', { text: label }), h('div.seg', null,
+      ...[1, 2, 3, 4, 5].map((n) => {
+        const button = h('button', { type: 'button', 'aria-label': `${label} ${n}`, onclick: () => {
+          if (S.garageSaving) return;
+          pick[key] = n;
+          pick.dirty = pick.front_wing !== S.car.front_wing || pick.rear_wing !== S.car.rear_wing;
+          S.garageNotice = pick.dirty ? '변경한 세팅은 적용 버튼을 눌러야 반영됩니다.' : '';
+          refresh();
+        } }, String(n));
+        controls.push({ button, key, n });
+        return button;
+      })));
+    const applyButton = h('button.cta', { type: 'button', onclick: apply }, '세팅 적용');
+    function refresh() {
+      const current = S.car || {};
+      if (!pick.dirty && !S.garageSaving) {
+        pick.front_wing = current.front_wing || 3;
+        pick.rear_wing = current.rear_wing || 3;
+      }
+      const mode = { standard: '표준', eco: '절약', overtake: '오버테이크' };
+      const drs = { zones: 'DRS 구간에서만', always: '항상', off: '끔' };
+      stats.speed.textContent = `${Math.round(R.mem.get('topSpeed'))} km/h`;
+      stats.power.textContent = `${current.power_kw ?? '-'} kW`;
+      stats.mode.textContent = mode[current.engine_map] || String(current.engine_map ?? '-');
+      stats.drs.textContent = drs[current.drs] || String(current.drs ?? '-');
+      for (const { button, key, n } of controls) {
+        button.classList.toggle('on', pick[key] === n);
+        button.setAttribute('aria-pressed', pick[key] === n ? 'true' : 'false');
+        button.disabled = S.garageSaving;
+      }
+      applyButton.disabled = S.garageSaving || !pick.dirty;
+      applyButton.textContent = S.garageSaving ? '적용 중...' : '세팅 적용';
+      out.textContent = S.garageNotice;
+    }
+    async function apply() {
+      if (S.garageSaving || !pick.dirty) return;
+      S.garageSaving = true;
+      S.garageNotice = '세팅을 적용하고 있습니다...';
+      refresh();
+      try {
+        const r = await net.request('PATCH', '/api/v1/garage/car', { front_wing: pick.front_wing, rear_wing: pick.rear_wing });
+        if (r.ok) { pick.dirty = false; S.garageNotice = '세팅을 적용했어요.'; }
+        else S.garageNotice = `적용 실패 (${r.status || '응답 없음'}). 다시 시도하세요.`;
+      } finally {
+        S.garageSaving = false;
+        if (S.garageView) S.garageView.refresh();
+      }
+    }
+    S.garageView = view;
+    fill(h('h3', { text: '차고 · 차량 세팅' }),
+      h('div.stats', null, ...[['speed', '최고 속도'], ['power', '엔진 출력'], ['mode', '엔진 모드'], ['drs', 'DRS']].map(([key, label]) =>
+        h('div', null, h('small', { text: label }), stats[key]))),
+      row('front_wing', '프런트 윙 (그립)'), row('rear_wing', '리어 윙 (낮을수록 직선이 빠름)'),
+      applyButton, out, h('p.muted', { text: '엔진 출력과 엔진 모드는 FIA 규정으로 고정되어 있습니다.' }));
+    refresh();
+  }
+
   function shopPanel(box, compact) {
     const out = h('p.muted');
     const list = h('div.shop');
@@ -895,57 +1062,186 @@
       list.replaceChildren(...items.map((it) => h('div.item', null,
         h('div', null, h('b', { text: it.name }), h('small', { text: `보유 ${(shop.owned || {})[it.id] ?? 0}` })),
         h('span.price', { text: `${it.price.toLocaleString('ko-KR')} CR` }),
-        h('button.btn', { type: 'button', onclick: () => buy(it) }, '구매'))));
+        h('button.btn', { type: 'button', disabled: S.shopBusy, onclick: () => buy(it) }, '구매'))));
       wallet.textContent = `${R.mem.get('credits').toLocaleString('ko-KR')} CR`;
     };
     const wallet = h('b.wallet');
     const buy = async (it) => {
-      const r = await net.request('POST', '/api/v1/shop/order', { item: it.id, qty: 1 });
-      if (r.ok) { out.textContent = `${it.name} 구매 완료`; beep(1320, 0.08); }
-      else out.textContent = r.status === 402 ? '크레딧이 부족합니다.' : `구매 실패 (${r.status})`;
+      if (S.shopBusy) return;
+      S.shopBusy = true;
       draw();
+      try {
+        const r = await net.request('POST', '/api/v1/shop/order', { item: it.id, qty: 1 });
+        if (r.ok) { out.textContent = `${it.name} 구매 완료`; beep(1320, 0.08); }
+        else out.textContent = r.status === 402 ? '크레딧이 부족합니다.' : `구매 실패 (${r.status || '응답 없음'})`;
+      } finally {
+        S.shopBusy = false;
+        draw();
+        if (S.pitView && S.pitView.refresh) S.pitView.refresh();
+      }
     };
     box.replaceChildren(...(compact ? [] : [h('h3', { text: '상점' })]), h('div.walletrow', null, h('span', { text: '보유 크레딧' }), wallet), list, out);
+    S.shopDraw = draw;
     draw();
     net.request('GET', '/api/v1/shop', undefined, { bg: true }).then(draw);
   }
 
   // 피트 박스 --------------------------------------------------------------------------
-  function openPit() {
+  async function openPit(resumedPit = null) {
+    if (S.done || (S.pit && S.pitView)) return;
+    S.menu = false;
+    $('menu').hidden = true;
     S.pit = true;
     R.paused = true;
     const box = $('pitbox');
-    const owned = (S.shop && S.shop.owned) || {};
-    let choice = null;
-    const out = h('p.muted');
-    const tyreBtn = (c, label) => h('button.tyrebtn.' + c, { type: 'button', onclick: (e) => {
-      choice = c;
-      box.querySelectorAll('.tyrebtn').forEach((b) => b.classList.toggle('on', b === e.currentTarget));
-    } }, h('i'), h('b', { text: label }), h('small', { text: `${owned['tyre_' + c] ?? 0}세트` }));
+    const sequence = ++S.pitSequence;
+    const view = { choice: null, busy: false, fitted: resumedPit && resumedPit.service_compound,
+      resumeService: !!(resumedPit && resumedPit.service_compound),
+      remainingServiceMs: resumedPit && resumedPit.service_remaining_ms, refresh };
+    S.pitView = view;
+    S.pitVisit = resumedPit && resumedPit.active_visit || null;
+    const out = h('p.muted', { role: 'status', text: '피트 정차를 확인하고 있습니다...' });
+    const progress = h('p.pit-progress');
+    const counts = {};
+    const buttons = {};
+    const tyreBtn = (compound) => {
+      counts[compound] = h('small');
+      return buttons[compound] = h('button.tyrebtn.' + compound, { type: 'button', onclick: () => {
+        if (view.busy || view.fitted) return;
+        view.choice = compound;
+        refresh();
+      } }, h('i'), h('b', { text: R.COMPOUND[compound].name }), counts[compound]);
+    };
+    const noChange = h('button.btn', { type: 'button', onclick: () => release(null) }, '교체 없이 출발');
+    const releaseButton = h('button.cta', { type: 'button', onclick: () => release(view.choice) }, '타이어 교체 · Enter');
+    const entryRetry = h('button.btn', { type: 'button', hidden: true, onclick: registerVisit }, '정차 다시 확인');
     const shopBox = h('div.pitshop');
     box.replaceChildren(h('div.pitcard', null,
-      h('h2', { text: '피트 박스' }),
-      h('p.muted', { text: '끼울 타이어를 고르고 릴리즈하세요. 세트가 없으면 상점에서 사야 합니다.' }),
-      h('div.tyres', null, tyreBtn('soft', '소프트'), tyreBtn('medium', '미디엄'), tyreBtn('hard', '하드')),
-      h('h4', { text: '상점' }), shopBox, out,
-      h('div.pitbtns', null,
-        h('button.btn', { type: 'button', onclick: () => release(null) }, '교체 없이 출발'),
-        h('button.cta', { type: 'button', onclick: () => release(choice) }, '릴리즈 · Enter'))));
+      h('span#pitremain.pit-clock', { text: fmt.clock(remainingMs()) }), h('h2', { text: '피트 박스' }),
+      h('p.muted', { text: '차량은 정지해도 제한 시간은 계속 흐릅니다. 새 타이어 장착과 크루 작업이 끝나야 교체 1회로 인정됩니다.' }),
+      progress, h('div.tyres', null, ...['soft', 'medium', 'hard'].map(tyreBtn)),
+      h('h4', { text: '상점' }), shopBox, out, entryRetry, h('div.pitbtns', null, noChange, releaseButton)));
     shopPanel(shopBox, true);
     box.hidden = false;
-    async function release(c) {
-      if (c) {
-        const r = await net.request('POST', '/api/v1/pit/tyres', { compound: c });
-        if (!r.ok) { out.textContent = r.status === 409 ? '그 타이어 세트가 없어요. 상점에서 먼저 사세요.' : `교체 실패 (${r.status})`; return; }
+    S.pitRelease = () => release(view.choice);
+
+    function current() { return !S.done && S.pitView === view && sequence === S.pitSequence; }
+    function refresh() {
+      const owned = S.shop && S.shop.owned || {};
+      if (!view.choice && !view.fitted) {
+        view.choice = [R.compound, 'medium', 'hard', 'soft'].find((c) => (owned['tyre_' + c] || 0) > 0) || null;
+      }
+      if (view.fitted) view.choice = view.fitted;
+      for (const compound of ['soft', 'medium', 'hard']) {
+        const quantity = owned['tyre_' + compound] || 0;
+        counts[compound].textContent = `${quantity}세트`;
+        buttons[compound].classList.toggle('on', view.choice === compound);
+        buttons[compound].setAttribute('aria-pressed', view.choice === compound ? 'true' : 'false');
+        buttons[compound].disabled = view.busy || !!view.fitted || quantity < 1;
+      }
+      const rules = pitStatus();
+      progress.textContent = `필수 교체 ${rules.completed}/${rules.required}회 완료 · ${rules.remaining}회 남음`;
+      noChange.disabled = view.busy || !!view.fitted || rules.remaining > 0 || !S.pitVisit;
+      noChange.title = rules.remaining > 0 ? '필수 타이어 교체가 남아 있습니다.' : '';
+      releaseButton.disabled = view.busy || !S.pitVisit || (!view.fitted && (!view.choice || (owned['tyre_' + view.choice] || 0) < 1));
+      releaseButton.textContent = view.busy ? '확인 중...' : view.fitted ? '크루 작업 계속 · Enter' : '타이어 교체 · Enter';
+    }
+    async function registerVisit() {
+      if (!current() || view.busy) return;
+      view.busy = true;
+      entryRetry.hidden = true;
+      out.textContent = '피트 정차를 확인하고 있습니다...';
+      refresh();
+      const r = await raceRequest('/api/v1/pit/enter', {});
+      if (!current()) return;
+      view.busy = false;
+      if (r.ok && r.data && r.data.visit_id) {
+        S.pitVisit = r.data.visit_id;
+        applyPit(r.data.pit);
+        out.textContent = view.fitted ? '장착된 타이어를 확인했습니다. 남은 크루 작업을 계속하세요.' : '장착할 새 타이어를 선택하세요. 필요한 세트는 아래에서 구입할 수 있습니다.';
+      } else {
+        out.textContent = responseDetail(r, '피트 정차를 확인하지 못했습니다. 다시 확인하세요.');
+        entryRetry.hidden = false;
+      }
+      refresh();
+    }
+    async function release(compound) {
+      if (!current() || view.busy || !S.pitVisit) return;
+      if (!compound && pitStatus().remaining > 0) {
+        out.textContent = '필수 타이어 교체가 남아 있습니다. 장착할 타이어를 선택하세요.';
+        return;
+      }
+      if (compound && !view.fitted && ((S.shop && S.shop.owned || {})['tyre_' + compound] || 0) < 1) {
+        out.textContent = '그 타이어 세트가 없습니다. 상점에서 먼저 구입하세요.';
+        return;
+      }
+      view.busy = true;
+      refresh();
+      if (compound && !view.fitted) {
+        const r = await raceRequest('/api/v1/pit/tyres', { compound, visit_id: S.pitVisit });
+        if (!current()) return;
+        if (!r.ok || !r.data) {
+          view.busy = false;
+          out.textContent = responseDetail(r, `교체 실패 (${r.status || '응답 없음'}). 다시 시도하세요.`);
+          refresh();
+          return;
+        }
       }
       box.hidden = true;
       S.pit = false;
+      S.pitView = null;
+      S.shopDraw = null;
       S.pitRelease = null;
-      R.paused = !document.hasFocus();
-      R.pitRelease(c);
+      const resumeOptions = view.resumeService ? { remainingMs: view.remainingServiceMs, resumed: true } : undefined;
+      R.pitRelease(compound, resumeOptions);
+      updateDrivingPause();
       $('view').focus();
     }
-    S.pitRelease = () => release(choice);
+    if (S.pitVisit) {
+      view.busy = false;
+      out.textContent = view.fitted ? '장착된 타이어가 있습니다. 남은 크루 작업을 계속하세요.' : '이전 피트 정차를 이어갑니다. 장착할 타이어를 선택하세요.';
+      refresh();
+    } else await registerVisit();
+  }
+
+  async function completePit() {
+    if (S.done) return;
+    // 물리 이벤트가 발생한 바로 그 프레임에 막아, 서버 확인 전에 출발하지 않는다.
+    R.paused = true;
+    S.pitAwaitingAck = true;
+    S.pit = true;
+    if (S.pitCompleteBusy) return;
+    S.pitCompleteBusy = true;
+    const visit = S.pitVisit;
+    const box = $('pitbox');
+    const out = h('p.muted', { role: 'status', text: '타이어 교체 완료를 확인하고 있습니다...' });
+    const retry = h('button.cta', { type: 'button', disabled: true, onclick: completePit }, '완료 다시 확인');
+    S.pitView = null;
+    S.shopDraw = null;
+    S.pitRelease = completePit;
+    box.replaceChildren(h('div.pitcard', null,
+      h('span#pitremain.pit-clock', { text: fmt.clock(remainingMs()) }), h('h2', { text: '크루 작업 완료' }),
+      h('p.muted', { text: '정차 기록이 확인되면 출발합니다. 제한 시간은 계속 흐릅니다.' }), out, retry));
+    box.hidden = false;
+    try {
+      const r = visit ? await raceRequest('/api/v1/pit/complete', { visit_id: visit }) : { ok: false, status: 0, data: null };
+      if (S.done) return;
+      if (!r.ok || !r.data) {
+        out.textContent = responseDetail(r, '완료 확인을 받지 못했습니다. 차량은 정지해 있습니다. 다시 확인하세요.');
+        retry.disabled = false;
+        return;
+      }
+      applyPit(r.data.pit);
+      S.pitVisit = null;
+      S.pitRelease = null;
+      S.pitAwaitingAck = false;
+      S.pit = false;
+      box.hidden = true;
+      updateDrivingPause();
+      banner('GO GO GO', 'green', 1200);
+      beep(990, 0.12);
+      $('view').focus();
+    } finally { S.pitCompleteBusy = false; }
   }
 
   // 결과 ------------------------------------------------------------------------------
@@ -960,6 +1256,10 @@
     R.paused = true;
     S.polls.forEach(clearInterval);
     S.polls = [];
+    S.pitSequence += 1;
+    S.pitView = null;
+    S.pitRelease = null;
+    S.shopDraw = null;
     $('menu').hidden = true;
     $('pitbox').hidden = true;
     $('hud').hidden = true;
@@ -993,11 +1293,14 @@
     const classification = res.classification || [];
     const me = classification.find((r) => r.me) || {};
     const leaderMs = classification.find((r) => r.pos === 1)?.total_ms || 0;
-    const reason = { flag: '완주', cap: '시간 종료', quit: '기권' }[res.reason] || '';
+    const reason = { flag: '완주', cap: '시간 종료', quit: '기권', pit_required: '필수 피트 미완료' }[res.reason] || '';
+    const pit = res.pit || S.pitRules;
+    const pitSummary = pit ? `필수 타이어 교체 ${pit.completed}/${pit.required}회${pit.completed < pit.required ? ' · 완주 조건 미충족' : ' 완료'}` : '';
     box.replaceChildren(h('div.resultcard', null,
       h('header', null, h('span.tag', { text: `레이스 결과 · ${reason}` }),
-        h('h2', { text: res.finished ? `P${me.pos} 완주` : `P${me.pos ?? '-'} · ${res.laps}/${R.laps}랩` }),
-        h('p', { text: `${res.driver} · 베스트 랩 ${fmt.lap(res.best_ms)}` })),
+        h('h2', { text: res.reason === 'pit_required' ? '필수 피트 미완료' : res.finished ? `P${me.pos} 완주` : `P${me.pos ?? '-'} · ${res.laps}/${R.laps}랩` }),
+        h('p', { text: `${res.driver} · 베스트 랩 ${fmt.lap(res.best_ms)}` }),
+        pitSummary ? h('p', { class: pit.completed < pit.required ? 'err' : 'muted', text: pitSummary }) : null),
       h('div.classif', null, ...classification.map((r) => h('div.cr' + (r.me ? '.me' : '') + (r.dsq ? '.dsq' : ''), null,
         h('span.pos', { text: r.dsq ? 'DSQ' : r.pos }), h('span', { text: `${r.car}` }), h('b', { text: r.code }),
         h('span', { text: r.team }),
@@ -1006,7 +1309,7 @@
       h('div.score', null,
         h('div', null, h('small', { text: '레이스 포인트' }), h('b', { text: res.race_points }))),
       h('div.ranks', null, ...[['finish', '완주 랭킹', res.finish_ms !== null && res.finish_ms !== undefined ? fmt.lap(res.finish_ms)
-        : res.finished ? '기록 제외 (규정 위반)' : '완주 못 함']].map(([key, label, value]) => {
+        : res.reason === 'pit_required' ? '필수 피트 미완료' : res.finished ? S.resumeExcludedLap ? '기록 제외 (주행 복구 랩 포함)' : '기록 제외 (규정 위반)' : '완주 못 함']].map(([key, label, value]) => {
         const rk = res.ranks && res.ranks[key];
         return h('div', null, h('small', { text: label }), h('b', { text: value }), h('span', { text: rk ? `타워 ${rk.pos}위${rk.best ? '' : ' (예전 기록이 더 좋음)'}` : '순위 없음' }));
       })),
@@ -1092,10 +1395,10 @@
     R.keys.steer = null; R.keys.throttle = 0; R.keys.brake = 0;
   };
   addEventListener('blur', () => { releaseKeys(); if (S.racing) R.paused = true; });
-  addEventListener('focus', () => { if (S.racing && !S.menu && !S.pit) R.paused = false; });
+  addEventListener('focus', () => { if (S.racing) updateDrivingPause(); });
   addEventListener('gamepadconnected', (e) => toast(`게임패드 연결 · ${e.gamepad.id}`, 'ok'));
   addEventListener('gamepaddisconnected', () => { S.gamepad = null; syncInput(); toast('게임패드 연결 해제'); });
-  $('view').addEventListener('mousedown', () => { resumeAudio(); $('view').focus(); if (S.racing && !S.menu && !S.pit) R.paused = false; });
+  $('view').addEventListener('mousedown', () => { resumeAudio(); $('view').focus(); if (S.racing) updateDrivingPause(); });
   addEventListener('resize', () => V.resize());
 
   // 시작 ------------------------------------------------------------------------------
@@ -1114,18 +1417,21 @@
       h('div.lbrow', null, h('small', { text: '지난 랩' }), h('b#laplast', { text: '-:--.---' })),
       h('div.lbrow', null, h('small', { text: '베스트' }), h('b#lapbest.purple', { text: '-:--.---' })),
       h('div.lbrow.delta', null, h('small', { text: '베스트 대비' }), h('b#lapdelta', { text: '--' })),
-      h('div.lbrow', null, h('small', { text: '남은 시간' }), h('b#remain', { text: '7:00' })),
+      h('div.lbrow', null, h('small', { text: '남은 시간' }), h('b#remain', { text: '10:00' })),
+      h('div.lbrow.pit-rule', null, h('small', { text: '필수 피트' }), h('b#pitstatus', { text: '0/1회' })),
+      h('small#pitnote.pitnote', { text: '타이어 교체 1회 남음 · P 요청' }),
       h('div.lbrow', null, h('small', { text: '크레딧' }), h('b#credits', { text: '300' })));
     S.secEls = [...$('lapbox').querySelector('.secs').children];
   }
 
   function frame(ts) {
-    const dt = Math.min(0.1, (ts - S.lastFrame) / 1000 || 0);
+    const elapsed = S.lastFrame ? Math.max(0, (ts - S.lastFrame) / 1000) : 0;
+    const dt = Math.min(0.1, elapsed);
     S.lastFrame = ts;
     pollGamepad();
     R.mem.churn(3);
     if (S.racing || S.done) {
-      if (!S.done) R.step(dt);
+      if (!S.done) R.step(elapsed);
       V.draw(R.view(), S.done ? 0 : dt);
       if (S.racing) hud(dt);
     } else attract(dt);

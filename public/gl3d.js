@@ -851,7 +851,7 @@
     // 차
     const cars = [];
     if (!opts.attract) {
-      for (const b of view.cars || []) if (b.alpha > 0.05) cars.push({ x: b.x, y: b.y, z: b.z, th: b.th, pitch: b.pitch, team: b.team, compound: 'hard', spin: (S.t * b.v) / 0.36, steer: 0, alpha: b.alpha, braking: !!b.braking });
+      for (const b of view.cars || []) if (b.alpha > 0.05) cars.push({ x: b.x, y: b.y, z: b.z, th: b.th, pitch: b.pitch, team: b.team, compound: b.compound || 'medium', spin: (S.t * b.v) / 0.36, steer: 0, alpha: b.alpha, braking: !!b.braking });
       cars.push({ x: view.px, y: view.py, z: view.pz, th: view.th, pitch: view.pitch, team: view.team || 7, compound: view.compound, spin: view.wheelSpin, steer: view.steer, player: true, braking: !!view.braking });
     }
     p = useLit();

@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -102,16 +103,40 @@ class RaceTests(unittest.TestCase):
         with server.LOCK:
             server.SESSIONS.clear()
 
-    def race(self, name="테스터"):
+    def race(self, name="테스터", compound="medium"):
         c = Client(self.port)
         st, data, _ = c.req("POST", "/api/session/start", {"driver": name})
         self.assertEqual(st, 200, data)
         self.assertNotIn("token", data)  # 브리핑 단계에서는 시계도 토큰도 없다
-        st, ready, _ = c.req("POST", "/api/session/ready", {})
+        st, ready, _ = c.req("POST", "/api/session/ready", {"starting_compound": compound})
         self.assertEqual(st, 200, ready)
         c.token = ready["token"]
         c.ready = ready
         return c
+
+    def _session(self, driver):
+        return next(s for s in reversed(list(server.SESSIONS.values())) if s.driver == driver)
+
+    def _pit_stop(self, client, driver, compound="hard"):
+        session = self._session(driver)
+        age_session(driver, 5)
+        if session.owned["tyre_" + compound] < 1:
+            self.assertEqual(client.api("POST", "/api/v1/shop/order", {"item": "tyre_" + compound, "qty": 1})[0], 200)
+        st, entered, _ = client.api("POST", "/api/v1/pit/enter", {})
+        self.assertEqual(st, 200, entered)
+        visit = entered["visit_id"]
+        st, fitted, _ = client.api("POST", "/api/v1/pit/tyres", {"compound": compound, "visit_id": visit})
+        self.assertEqual(st, 200, fitted)
+        with session.lock:
+            session._pit_visit["fitted_at"] -= game.PIT_SERVICE_S + 0.1
+        st, completed, _ = client.api("POST", "/api/v1/pit/complete", {"visit_id": visit})
+        self.assertEqual(st, 200, completed)
+        return visit, completed
+
+    def _fulfill_pits(self, client, driver):
+        session = self._session(driver)
+        while session.pit_stops < session.required_pit_stops:
+            self._pit_stop(client, driver)
 
     # 기본 -----------------------------------------------------------------
 
@@ -156,7 +181,8 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(c.req("POST", "/api/session/ready", {})[0], 200)
         # 새로고침하고 돌아온 참가자다. 시계를 다시 켜지 않고 지금 판을 그대로 돌려준다.
         st, again, _ = c.req("POST", "/api/session/ready", {})
-        self.assertEqual((st, again["resumed"], again["lights_ms"]), (200, True, 0))
+        self.assertEqual((st, again["resumed"]), (200, True))
+        self.assertGreater(again["lights_ms"], 0)
         self.assertTrue(0 < again["cap_ms"] <= 606000, again["cap_ms"])  # 남은 시간이지 새 10분이 아니다
 
     def test_no_session(self):
@@ -230,9 +256,16 @@ class RaceTests(unittest.TestCase):
         self.assertIn("V4", c.found())
         st, out, _ = c.api("POST", "/api/v1/shop/order", {"item": "n1tro", "qty": 1})
         self.assertEqual((st, out["owned"]["n1tro"]), (200, 1))
-        st, out, _ = c.api("POST", "/api/v1/pit/tyres", {"compound": "soft"})
+        age_session("테스터", 5)
+        visit = c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
+        st, out, _ = c.api("POST", "/api/v1/pit/tyres", {"compound": "soft", "visit_id": visit})
         self.assertEqual((st, out["owned"]["tyre_soft"]), (200, 0))
-        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", {"compound": "soft"})[0], 409)
+        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", {"compound": "soft", "visit_id": visit})[0], 200)
+        with self._session("테스터").lock:
+            self._session("테스터")._pit_visit["fitted_at"] -= game.PIT_SERVICE_S + 0.1
+        c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})
+        next_visit = c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
+        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", {"compound": "soft", "visit_id": next_visit})[0], 409)
 
     # 레드팀 체인 -------------------------------------------------------------
     # V5 는 체인 1단계로 옮겼다. 검색은 이제 lab/ 의 PostgreSQL 로 간다.
@@ -544,6 +577,7 @@ class RaceTests(unittest.TestCase):
         """
         for name, lap_ms in (("임계값", 45000), ("빠른주장", 60000)):
             c = self.race(name)
+            self._fulfill_pits(c, name)
             for lap in range(1, game.LAPS + 1):
                 age_session(name, 3)  # 실제로는 랩마다 3초밖에 안 지났다
                 c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": lap_ms})
@@ -618,8 +652,9 @@ class RaceTests(unittest.TestCase):
 
     def test_finish_classification_and_tower(self):
         c = self.race("정직")
+        self._fulfill_pits(c, "정직")
         for lap in range(1, game.LAPS + 1):
-            age_session("정직", 81)
+            age_session("정직", 81 * lap)
             c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 80000})
         st, res, _ = c.req("POST", "/api/session/finish", {"reason": "flag"})
         self.assertEqual(st, 200)
@@ -633,6 +668,7 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(c.api("GET", "/api/v1/me")[0], 410)  # 끝난 세션의 게임 API 는 닫힌다
 
         h = self.race("해커")
+        self._fulfill_pits(h, "해커")
         claims = {"sub": "해커", "team": 7, "car": 7, "role": "race_control"}
         tok = f"{b64({'alg': 'none'})}.{b64(claims)}."
         h.api("POST", "/api/v1/race-control/penalties", {"car": 1, "action": "black_flag"}, tok)
@@ -685,8 +721,11 @@ class RaceTests(unittest.TestCase):
 
     def _laps(self, client, driver, laps):
         """(lap_ms, clean) 목록을 랩마다 실제로 그만큼 흐른 것처럼 보낸다."""
+        self._fulfill_pits(client, driver)
+        cumulative_ms = 0
         for n, (lap_ms, clean) in enumerate(laps, start=1):
-            age_session(driver, lap_ms / 1000 + 1)
+            cumulative_ms += lap_ms
+            age_session(driver, cumulative_ms / 1000 + 1)
             client.api("POST", "/api/v1/laps", {"lap": n, "lap_ms": lap_ms, "clean": clean})
 
     def test_tampered_or_hacked_runs_stay_off_the_finish_board(self):
@@ -726,6 +765,201 @@ class RaceTests(unittest.TestCase):
             self.assertEqual(res["finish_ms"], lap_ms * game.LAPS)
         board = c.req("GET", "/api/tower")[1]["boards"]["finish"]
         self.assertEqual([(r["driver"], r["finish_ms"]) for r in board], [("세판", 195000)])
+
+    def test_lap_when_all_opponents_are_disqualified(self):
+        c = self.race("전원실격")
+        claims = {"sub": "전원실격", "team": 7, "car": 7, "role": "race_control"}
+        token = f"{b64({'alg': 'none'})}.{b64(claims)}."
+        for opponent in self._session("전원실격").ai:
+            self.assertEqual(c.api("POST", "/api/v1/race-control/penalties",
+                                   {"car": opponent["car"], "action": "black_flag"}, token)[0], 200)
+        age_session("전원실격", 61)
+        status, result, _ = c.api("POST", "/api/v1/laps", {"lap": 1, "lap_ms": 60000})
+        self.assertEqual(status, 200)
+        self.assertTrue(result["fastest_lap"])
+        self.assertIn("V6", c.found())
+
+    def test_lap_retry_preserves_honest_record_and_receipt(self):
+        c = self.race("재전송")
+        s = age_session("재전송", 61)
+        payload = {"lap": 1, "lap_ms": 60000, "clean": True}
+        st, first, _ = c.api("POST", "/api/v1/laps", payload)
+        self.assertEqual(st, 200)
+        first_clock = s._lap_wall_at
+        st, replay, _ = c.api("POST", "/api/v1/laps", {**payload, "trap_kmh": 0.0})
+        self.assertEqual((st, replay), (200, first))
+        self.assertEqual(s.honest_laps, {1: 60000})
+        self.assertEqual(s._lap_wall_at, first_clock)
+        # 값이 바뀐 요청은 재전송으로 취급하지 않는다.
+        c.api("POST", "/api/v1/laps", {**payload, "clean": False})
+        self.assertNotIn(1, s.honest_laps)
+        c.api("POST", "/api/v1/laps", {**payload, "clean": False})
+        self.assertNotIn(1, s.honest_laps)
+
+    def test_delayed_lap_response_does_not_shorten_next_lap_window(self):
+        c = self.race("지연")
+        s = age_session("지연", 81)
+        self.assertEqual(c.api("POST", "/api/v1/laps", {"lap": 1, "lap_ms": 60000})[0], 200)
+        # 첫 랩 응답은 늦게 왔지만 두 랩의 실제 누적 시간은 121초다.
+        # 직전 요청 시각을 인위적으로 옮기지 않아 도착 간격 검사 회귀를 잡는다.
+        with s.lock:
+            s.go_at -= 40
+            s.cap_at -= 40
+        self.assertEqual(c.api("POST", "/api/v1/laps", {"lap": 2, "lap_ms": 60000})[0], 200)
+        self.assertEqual(s.honest_laps, {1: 60000, 2: 60000})
+
+    def test_out_of_order_laps_cannot_bypass_total_wall_time(self):
+        c = self.race("역순")
+        self._fulfill_pits(c, "역순")
+        age_session("역순", 61)
+        for lap in (3, 2, 1):
+            c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 60000})
+        result = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+        self.assertTrue(result["finished"])
+        self.assertIsNone(result["finish_ms"])
+
+    def test_ready_lab_wait_does_not_consume_race_budget(self):
+        session = game.Session("대기", 600, reset_lab=False)
+        session._lab_thread.join(timeout=1)
+        class Wait:
+            def join(self, timeout):
+                pass
+        session._lab_thread = Wait()
+        session._lab_reset = {"ok": False, "error": "test_lab_down"}
+        with patch.object(game.time, "monotonic", side_effect=[100.0, 115.0]):
+            ready = session.ready(100.0, "hard")
+        self.assertGreaterEqual(session.go_at, 119.1)
+        self.assertLessEqual(session.go_at, 119.9)
+        self.assertAlmostEqual(session.cap_at - session.go_at, 600)
+        self.assertGreaterEqual(ready["remaining_ms"], 604000)
+        self.assertEqual(ready["elapsed_ms"], 0)
+        self.assertEqual(ready["pit"]["required"], 1)
+        session.close()
+
+    def test_ready_resume_preserves_remaining_red_lights(self):
+        session = game.Session("신호복구", 600, reset_lab=False)
+        try:
+            session._lab_thread.join(timeout=1)
+            with patch.object(game.time, "monotonic", return_value=100.0):
+                session.ready(100.0, "soft")
+            go_at, cap_at = session.go_at, session.cap_at
+            during = session.ready(go_at - 1.25, "hard")
+            self.assertTrue(during["resumed"])
+            self.assertEqual(during["lights_ms"], 1250)
+            self.assertEqual(during["remaining_ms"], 601250)
+            self.assertEqual(during["elapsed_ms"], 0)
+            self.assertEqual(during["starting_compound"], "soft")
+            self.assertEqual((session.go_at, session.cap_at), (go_at, cap_at))
+            after = session.ready(go_at + 0.25)
+            self.assertEqual(after["lights_ms"], 0)
+            self.assertEqual(after["remaining_ms"], 599750)
+            self.assertEqual((session.go_at, session.cap_at), (go_at, cap_at))
+        finally:
+            session.close()
+
+    def test_starting_tyre_sets_pit_requirement(self):
+        for compound, required in (("soft", 2), ("medium", 1), ("hard", 1)):
+            c = self.race(compound, compound)
+            self.assertEqual(c.ready["starting_compound"], compound)
+            self.assertEqual(c.ready["pit"]["required"], required)
+            self.assertEqual(c.ready["pit"]["completed"], 0)
+            resumed = c.req("POST", "/api/session/ready", {"starting_compound": "hard"})[1]
+            self.assertTrue(resumed["resumed"])
+            self.assertEqual(resumed["starting_compound"], compound)
+            self.assertEqual(resumed["pit"]["required"], required)
+        c = Client(self.port)
+        c.req("POST", "/api/session/start", {"driver": "잘못된타이어"})
+        self.assertEqual(c.req("POST", "/api/session/ready", {"starting_compound": []})[0], 400)
+
+    def test_pit_service_is_idempotent_and_requires_crew_time(self):
+        c = self.race("피트")
+        s = age_session("피트", 5)
+        entered = c.api("POST", "/api/v1/pit/enter", {})[1]
+        visit = entered["visit_id"]
+        self.assertEqual(c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"], visit)
+        self.assertEqual(c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})[0], 409)
+        fit = {"compound": "hard", "visit_id": visit}
+        st, first, _ = c.api("POST", "/api/v1/pit/tyres", fit)
+        self.assertEqual((st, first["owned"]["tyre_hard"]), (200, 0))
+        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", fit)[1]["owned"]["tyre_hard"], 0)
+        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", {"compound": "medium", "visit_id": visit})[0], 409)
+        st, waiting, _ = c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})
+        self.assertEqual((st, waiting["error"]), (409, "pit_service_pending"))
+        self.assertGreater(waiting["retry_after_ms"], 0)
+        self.assertEqual(s.pit_stops, 0)
+        with s.lock:
+            s._pit_visit["fitted_at"] -= game.PIT_SERVICE_S + 0.1
+        st, completed, _ = c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})
+        self.assertEqual((st, completed["pit"]["completed"]), (200, 1))
+        self.assertEqual(c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})[1]["pit"]["completed"], 1)
+        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", fit)[1]["owned"]["tyre_hard"], 0)
+        self.assertEqual(s.pit_stops, 1)
+        # 정상 의무 정비 이후 선택적인 무교체 방문은 횟수를 늘리지 않는다.
+        empty = c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
+        self.assertFalse(c.api("POST", "/api/v1/pit/complete", {"visit_id": empty})[1]["counted"])
+        self.assertEqual(s.pit_stops, 1)
+
+    def test_pit_visit_cannot_be_shared_or_fitted_outside_pit(self):
+        a, b = self.race("피트에이"), self.race("피트비")
+        age_session("피트에이", 5)
+        age_session("피트비", 5)
+        self.assertEqual(a.api("POST", "/api/v1/pit/tyres", {"compound": "hard"})[0], 400)
+        visit = a.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
+        self.assertEqual(b.api("POST", "/api/v1/pit/tyres", {"compound": "hard", "visit_id": visit})[0], 409)
+        self.assertEqual(b.api("POST", "/api/v1/pit/complete", {"visit_id": visit})[0], 409)
+
+    def test_soft_requires_two_completed_tyre_changes(self):
+        c = self.race("소프트한번", "soft")
+        self._pit_stop(c, "소프트한번", "hard")
+        cumulative = 0
+        for lap in range(1, game.LAPS + 1):
+            cumulative += 60000
+            age_session("소프트한번", cumulative / 1000 + 1)
+            c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 60000})
+        result = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+        self.assertFalse(result["finished"])
+        self.assertEqual(result["reason"], "pit_required")
+        self.assertEqual(result["race_points"], 0)
+        self.assertIsNone(result["finish_ms"])
+        self.assertIsNone(result["race_pos"])
+        self.assertEqual((result["pit"]["required"], result["pit"]["completed"]), (2, 1))
+        self.assertEqual(c.req("GET", "/api/tower")[1]["boards"]["finish"], [])
+        d = self.race("소프트두번", "soft")
+        self._laps(d, "소프트두번", [(60000, True)] * game.LAPS)
+        result = d.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+        self.assertTrue(result["finished"])
+        self.assertEqual(result["finish_ms"], 180000)
+        self.assertEqual(result["pit"]["completed"], 2)
+
+    def test_no_pit_stop_cannot_complete_race(self):
+        for compound in ("medium", "hard"):
+            c = self.race(compound, compound)
+            for lap in range(1, game.LAPS + 1):
+                age_session(compound, 61 * lap)
+                c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 60000, "pit_stops": 999})
+            self.assertEqual(c.api("POST", "/api/v1/pit/enter", {})[0], 409)
+            result = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
+            self.assertFalse(result["finished"])
+            self.assertEqual(result["reason"], "pit_required")
+            self.assertEqual(result["pit"]["completed"], 0)
+
+    def test_resume_preserves_laps_and_active_pit_service(self):
+        c = self.race("再開")
+        s = age_session("再開", 61)
+        c.api("POST", "/api/v1/laps", {"lap": 1, "lap_ms": 60000})
+        visit = c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
+        c.api("POST", "/api/v1/pit/tyres", {"compound": "hard", "visit_id": visit})
+        ready = c.req("POST", "/api/session/ready", {"starting_compound": "soft"})[1]
+        self.assertTrue(ready["resumed"])
+        self.assertEqual(ready["starting_compound"], "medium")
+        self.assertEqual(ready["completed_laps"], 1)
+        self.assertEqual(ready["lap_times"], {"1": 60000})
+        self.assertEqual(ready["last_lap_ms"], 60000)
+        self.assertEqual(ready["best_ms"], 60000)
+        self.assertEqual(ready["pit"]["active_visit"], visit)
+        self.assertEqual(ready["pit"]["service_compound"], "hard")
+        self.assertGreater(ready["pit"]["service_remaining_ms"], 0)
+        self.assertEqual(s.owned["tyre_hard"], 0)
 
     def test_rate_limit_and_body_limit(self):
         c = self.race()
