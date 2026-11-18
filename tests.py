@@ -170,17 +170,26 @@ class RaceTests(unittest.TestCase):
         c = Client(self.port)
         public = (Path(TMP) / "allowlist-public").resolve()
         (public / "caA").mkdir(parents=True, exist_ok=True)
-        (public / "caA" / "index.html").write_text("<!doctype html><title>arm A</title>", encoding="utf-8")
         (public / "caA" / "worker.js").write_text("self.ok = true;", encoding="utf-8")
-        (public / "ca-probe.html").write_text("probe", encoding="utf-8")
+        (public / "caA" / "sw.js").write_text("self.arm = 'A';", encoding="utf-8")
+        (public / "caB").mkdir(parents=True, exist_ok=True)
+        (public / "caB" / "sw.js").write_text("self.arm = 'B';", encoding="utf-8")
+        (public / "ca.html").write_text("<!doctype html><title>connection allowlist</title>", encoding="utf-8")
+        (public / "ca-probe").write_text("probe-readable", encoding="utf-8")
 
         with patch.object(server, "PUBLIC", public):
-            for path in ("/caA", "/caA/", "/caA/index.html"):
-                st, _, resp = c.req("GET", path)
-                self.assertEqual(st, 200, path)
-                self.assertEqual(resp.getheader("Connection-Allowlist"),
-                                 '("https://grand-prix.n1tro.org/caA/*")')
-            self.assertIsNone(c.req("GET", "/ca-probe.html")[2].getheader("Connection-Allowlist"))
+            responses = {path: c.req("GET", path) for path in
+                         ("/ca.html", "/caA/sw.js", "/caB/sw.js", "/ca-probe")}
+            for path, (status, _, resp) in responses.items():
+                self.assertEqual(status, 200, path)
+                self.assertIn("default-src 'self'", resp.getheader("Content-Security-Policy"), path)
+                self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer", path)
+                self.assertEqual(resp.getheader("X-Frame-Options"), "SAMEORIGIN", path)
+            self.assertEqual(responses["/caA/sw.js"][2].getheader("Connection-Allowlist"),
+                             '("https://grand-prix.n1tro.org/caA/*")')
+            for path in ("/ca.html", "/caB/sw.js", "/ca-probe"):
+                self.assertIsNone(responses[path][2].getheader("Connection-Allowlist"), path)
+            self.assertEqual(responses["/ca-probe"][2].getheader("Content-Type"), "text/plain; charset=utf-8")
             self.assertIsNone(c.req("GET", "/caA/worker.js")[2].getheader("Connection-Allowlist"))
 
     def test_start_rules(self):

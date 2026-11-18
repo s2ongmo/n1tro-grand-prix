@@ -41,6 +41,12 @@ TYPES = {
     ".png": "image/png",
     ".ico": "image/x-icon",
 }
+POC_STATIC_ROUTES = {
+    "/ca.html": ("ca.html", "text/html; charset=utf-8"),
+    "/caA/sw.js": ("caA/sw.js", "text/javascript; charset=utf-8"),
+    "/caB/sw.js": ("caB/sw.js", "text/javascript; charset=utf-8"),
+    "/ca-probe": ("ca-probe", "text/plain; charset=utf-8"),
+}
 HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -53,12 +59,12 @@ CONNECTION_ALLOWLIST = '("https://grand-prix.n1tro.org/caA/*")'
 
 
 def static_extra_headers(target, ctype):
-    """재현 문서에만 실험 헤더를 붙인다. 게임 본체와 /ca-probe 는 건드리지 않는다."""
+    """Arm A 서비스 워커 응답에만 실험 헤더를 붙인다."""
     try:
         relative = target.relative_to(PUBLIC)
     except ValueError:
         return {}
-    if ctype.startswith("text/html") and relative.parts and relative.parts[0] == "caA":
+    if ctype == TYPES[".js"] and relative.as_posix() == "caA/sw.js":
         return {"Connection-Allowlist": CONNECTION_ALLOWLIST}
     return {}
 
@@ -450,17 +456,19 @@ class Handler(BaseHTTPRequestHandler):
         return self.json(status, obj)
 
     def static(self, path):
+        ctype_override = None
+        poc_route = POC_STATIC_ROUTES.get(path)
+        if poc_route is not None:
+            path, ctype_override = "/" + poc_route[0], poc_route[1]
         if path in ("", "/"):
             path = "/index.html"
         elif path in ("/tower", "/booth"):
             path += ".html"
-        elif path in ("/caA", "/caA/"):
-            path = "/caA/index.html"
         try:
             target = (PUBLIC / path.lstrip("/\\")).resolve()
         except (OSError, ValueError):
             return self.json(404, {"error": "not_found"})
-        ctype = TYPES.get(target.suffix.lower())
+        ctype = ctype_override or TYPES.get(target.suffix.lower())
         if not ctype or not target.is_relative_to(PUBLIC) or not target.is_file():
             return self.json(404, {"error": "not_found"})
         self.send_body(200, target.read_bytes(), ctype, static_extra_headers(target, ctype))
