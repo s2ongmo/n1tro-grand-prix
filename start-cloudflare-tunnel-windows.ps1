@@ -10,6 +10,8 @@ $LogPath = Join-Path $StateRoot "cloudflared-supervisor.log"
 $RuntimeLogPath = Join-Path $StateRoot "cloudflared-runtime.log"
 $CloudflaredPath = "C:\Program Files (x86)\cloudflared\cloudflared.exe"
 $MutexName = "Local\N1TROGrandPrixCloudflared"
+$LocalHealthUrl = "http://127.0.0.1:8079/api/health"
+$PublicHealthUrl = "https://grand-prix.n1tro.org/api/health"
 
 [IO.Directory]::CreateDirectory($StateRoot) | Out-Null
 
@@ -39,6 +41,23 @@ function Get-TunnelProcess {
     return $processes[0]
 }
 
+function Test-HealthEndpoint {
+    param(
+        [string]$Url,
+        [int]$TimeoutSeconds
+    )
+    try {
+        $separator = if ($Url.Contains("?")) { "&" } else { "?" }
+        $probeUrl = $Url + $separator + "probe=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $response = Invoke-RestMethod -Uri $probeUrl -TimeoutSec $TimeoutSeconds `
+            -Headers @{ "Cache-Control" = "no-cache" }
+        return $response.ok -eq $true
+    }
+    catch {
+        return $false
+    }
+}
+
 $mutex = [Threading.Mutex]::new($false, $MutexName)
 $hasLock = $false
 $tokenPointer = [IntPtr]::Zero
@@ -53,14 +72,28 @@ try {
         exit 0
     }
 
-    if ($null -ne (Get-TunnelProcess)) {
-        exit 0
-    }
     if (-not (Test-Path -LiteralPath $CloudflaredPath)) {
         throw "cloudflared.exe is missing."
     }
     if (-not (Test-Path -LiteralPath $TokenPath)) {
         throw "The encrypted tunnel token is missing."
+    }
+
+    $existingProcess = Get-TunnelProcess
+    if ($null -ne $existingProcess) {
+        if (Test-HealthEndpoint -Url $PublicHealthUrl -TimeoutSeconds 12) {
+            exit 0
+        }
+        if (-not (Test-HealthEndpoint -Url $LocalHealthUrl -TimeoutSeconds 4)) {
+            Write-TunnelLog "Public health is unavailable, but the local game server is also unavailable. Tunnel restart skipped."
+            exit 1
+        }
+        Write-TunnelLog "Public health check failed while the local game is healthy. Restarting cloudflared PID $($existingProcess.ProcessId)."
+        Stop-Process -Id $existingProcess.ProcessId -Force
+        $stopDeadline = (Get-Date).AddSeconds(15)
+        while ((Get-Process -Id $existingProcess.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $stopDeadline) {
+            Start-Sleep -Milliseconds 250
+        }
     }
 
     $encryptedToken = (Get-Content -Raw -LiteralPath $TokenPath).Trim()
@@ -75,7 +108,7 @@ try {
     try {
         $env:TUNNEL_TOKEN = $plainToken
         $process = Start-Process -FilePath $CloudflaredPath `
-            -ArgumentList @("tunnel", "--no-autoupdate", "--loglevel", "warn", "--logfile", $RuntimeLogPath, "run") `
+            -ArgumentList @("tunnel", "--no-autoupdate", "--protocol", "http2", "--loglevel", "warn", "--logfile", $RuntimeLogPath, "run") `
             -WindowStyle Hidden -PassThru
     }
     finally {
@@ -92,7 +125,16 @@ try {
     if ($process.HasExited) {
         throw "cloudflared exited immediately with code $($process.ExitCode)."
     }
-    Write-TunnelLog "Cloudflare Tunnel started successfully (PID $($process.Id))."
+    $healthDeadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $healthDeadline) {
+        if (Test-HealthEndpoint -Url $PublicHealthUrl -TimeoutSeconds 5) {
+            Write-TunnelLog "Cloudflare Tunnel started successfully (PID $($process.Id), protocol http2)."
+            exit 0
+        }
+        Start-Sleep -Seconds 2
+    }
+    Write-TunnelLog "Cloudflare Tunnel process started (PID $($process.Id)), but public health is not ready yet."
+    exit 1
 }
 catch {
     Write-TunnelLog "ERROR: $($_.Exception.Message)"
