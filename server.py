@@ -49,6 +49,18 @@ HEADERS = {
     "Content-Security-Policy": ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
                                 "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"),
 }
+CONNECTION_ALLOWLIST = '("https://grand-prix.n1tro.org/caA/*")'
+
+
+def static_extra_headers(target, ctype):
+    """재현 문서에만 실험 헤더를 붙인다. 게임 본체와 /ca-probe 는 건드리지 않는다."""
+    try:
+        relative = target.relative_to(PUBLIC)
+    except ValueError:
+        return {}
+    if ctype.startswith("text/html") and relative.parts and relative.parts[0] == "caA":
+        return {"Connection-Allowlist": CONNECTION_ALLOWLIST}
+    return {}
 
 
 BOARDS = {
@@ -442,6 +454,8 @@ class Handler(BaseHTTPRequestHandler):
             path = "/index.html"
         elif path in ("/tower", "/booth"):
             path += ".html"
+        elif path in ("/caA", "/caA/"):
+            path = "/caA/index.html"
         try:
             target = (PUBLIC / path.lstrip("/\\")).resolve()
         except (OSError, ValueError):
@@ -449,7 +463,7 @@ class Handler(BaseHTTPRequestHandler):
         ctype = TYPES.get(target.suffix.lower())
         if not ctype or not target.is_relative_to(PUBLIC) or not target.is_file():
             return self.json(404, {"error": "not_found"})
-        self.send_body(200, target.read_bytes(), ctype)
+        self.send_body(200, target.read_bytes(), ctype, static_extra_headers(target, ctype))
 
 
 def lan_ip():

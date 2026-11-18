@@ -145,6 +145,7 @@ class RaceTests(unittest.TestCase):
         st, body, resp = c.req("GET", "/")
         self.assertEqual(st, 200)
         self.assertIn("default-src 'self'", resp.getheader("Content-Security-Policy"))
+        self.assertIsNone(resp.getheader("Connection-Allowlist"))
         self.assertIn('id="rankopen"', body)
         self.assertIn('id="rankings"', body)
         self.assertIn("랭킹 보기", body)
@@ -164,6 +165,23 @@ class RaceTests(unittest.TestCase):
         # 해킹 툴킷은 없다. 부스 화면은 게임 하나이고 취약점은 전부 서버 쪽에 있다.
         for gone in ("/kit", "/kit.html", "/kit.js", "/kit.css"):
             self.assertEqual(c.req("GET", gone)[0], 404, gone)
+
+    def test_connection_allowlist_header_is_path_scoped(self):
+        c = Client(self.port)
+        public = (Path(TMP) / "allowlist-public").resolve()
+        (public / "caA").mkdir(parents=True, exist_ok=True)
+        (public / "caA" / "index.html").write_text("<!doctype html><title>arm A</title>", encoding="utf-8")
+        (public / "caA" / "worker.js").write_text("self.ok = true;", encoding="utf-8")
+        (public / "ca-probe.html").write_text("probe", encoding="utf-8")
+
+        with patch.object(server, "PUBLIC", public):
+            for path in ("/caA", "/caA/", "/caA/index.html"):
+                st, _, resp = c.req("GET", path)
+                self.assertEqual(st, 200, path)
+                self.assertEqual(resp.getheader("Connection-Allowlist"),
+                                 '("https://grand-prix.n1tro.org/caA/*")')
+            self.assertIsNone(c.req("GET", "/ca-probe.html")[2].getheader("Connection-Allowlist"))
+            self.assertIsNone(c.req("GET", "/caA/worker.js")[2].getheader("Connection-Allowlist"))
 
     def test_start_rules(self):
         c = Client(self.port)
