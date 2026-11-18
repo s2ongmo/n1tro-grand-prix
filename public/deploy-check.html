@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>N1TRO Deployment Check</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, Pretendard, "Noto Sans KR", system-ui, sans-serif;
+      background: #07090d;
+      color: #f4f7fb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      min-height: 100vh;
+      margin: 0;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 18% 20%, rgba(255, 49, 49, .2), transparent 30rem),
+        radial-gradient(circle at 85% 78%, rgba(42, 173, 255, .15), transparent 28rem),
+        #07090d;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      opacity: .22;
+      background-image: linear-gradient(rgba(255,255,255,.055) 1px, transparent 1px),
+                        linear-gradient(90deg, rgba(255,255,255,.055) 1px, transparent 1px);
+      background-size: 44px 44px;
+      mask-image: linear-gradient(to bottom, black, transparent 82%);
+    }
+    main {
+      position: relative;
+      width: min(720px, calc(100% - 32px));
+      padding: clamp(32px, 7vw, 70px);
+      border: 1px solid rgba(255,255,255,.14);
+      border-radius: 28px;
+      background: rgba(11, 14, 20, .78);
+      box-shadow: 0 28px 90px rgba(0,0,0,.55);
+      backdrop-filter: blur(14px);
+    }
+    .eyebrow {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: #aeb7c5;
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: .18em;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #42e37c;
+      box-shadow: 0 0 18px #42e37c;
+    }
+    h1 {
+      margin: 24px 0 14px;
+      font-size: clamp(48px, 11vw, 96px);
+      line-height: .9;
+      letter-spacing: -.065em;
+    }
+    h1 span { color: #ff3434; }
+    p {
+      max-width: 560px;
+      margin: 0;
+      color: #b9c1cd;
+      font-size: clamp(16px, 2.6vw, 20px);
+      line-height: 1.65;
+    }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 34px;
+    }
+    .chip {
+      padding: 9px 13px;
+      border: 1px solid rgba(255,255,255,.13);
+      border-radius: 999px;
+      color: #d9dfe8;
+      background: rgba(255,255,255,.045);
+      font: 700 12px/1 ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    a {
+      display: inline-block;
+      margin-top: 34px;
+      color: #fff;
+      font-weight: 800;
+      text-decoration: none;
+      border-bottom: 2px solid #ff3434;
+      padding-bottom: 5px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="eyebrow"><span class="dot"></span> STATIC PAGE · LIVE</div>
+    <h1>N1TRO<br><span>ONLINE.</span></h1>
+    <p>이 페이지가 보이면 GitHub에서 운영 PC와 Cloudflare Tunnel까지 이어지는 배포 경로가 정상입니다.</p>
+    <div class="meta">
+      <span class="chip">OWASP SEOUL</span>
+      <span class="chip">GRAND PRIX</span>
+      <span class="chip">2026-11-18</span>
+    </div>
+    <a href="/">게임으로 돌아가기 →</a>
+  </main>
+</body>
+</html>
