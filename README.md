@@ -47,6 +47,14 @@ python tests.py         # 게임 테스트 36개. 커밋 전에 한 번
    `/var/run/docker.sock` 마운트, 노트북 폴더 마운트, `network_mode: host`, `pid: host` 중
    하나라도 들어가면 부스 노트북이 열립니다.
 
+### 운영 PC 자동 배포
+
+부스 운영 PC는 Windows 예약 작업으로 `auto-deploy-windows.ps1` 을 1분마다 실행합니다. `origin/main` 에
+새 fast-forward 커밋이 생기면 별도 후보 폴더에서 테스트한 뒤, 진행 중인 레이스가 없을 때만 pull 하고
+서버를 재시작합니다. `lab/` 변경이 포함된 경우에만 Docker 랩도 다시 빌드하고 검증합니다. 로컬에 추적
+중인 변경이 있거나 테스트가 실패하면 현재 서버를 그대로 유지하며, 로그는
+`%LOCALAPPDATA%\N1TROGrandPrix\auto-deploy.log` 에 남습니다.
+
 ## 실행
 
 Python 3.11 이상만 있으면 됩니다 (외부 패키지, 외부 이미지, 인터넷 연결 모두 필요 없음).
