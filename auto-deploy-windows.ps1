@@ -143,17 +143,19 @@ function Test-CandidateCommit {
         Invoke-Git @("archive", "--format=zip", "--output=$archivePath", $TargetCommit) | Out-Null
         Expand-Archive -LiteralPath $archivePath -DestinationPath $candidateRoot -Force
 
-        $candidateScript = Join-Path $candidateRoot "auto-deploy-windows.ps1"
-        if (-not (Test-Path -LiteralPath $candidateScript)) {
-            throw "Candidate commit removes auto-deploy-windows.ps1."
-        }
-        $parseTokens = $null
-        $parseErrors = $null
-        [Management.Automation.Language.Parser]::ParseFile(
-            $candidateScript, [ref]$parseTokens, [ref]$parseErrors
-        ) | Out-Null
-        if ($parseErrors.Count -gt 0) {
-            throw "Candidate auto-deploy-windows.ps1 has a PowerShell syntax error: $($parseErrors[0].Message)"
+        foreach ($scriptName in @("auto-deploy-windows.ps1", "start-cloudflare-tunnel-windows.ps1")) {
+            $candidateScript = Join-Path $candidateRoot $scriptName
+            if (-not (Test-Path -LiteralPath $candidateScript)) {
+                throw "Candidate commit removes $scriptName."
+            }
+            $parseTokens = $null
+            $parseErrors = $null
+            [Management.Automation.Language.Parser]::ParseFile(
+                $candidateScript, [ref]$parseTokens, [ref]$parseErrors
+            ) | Out-Null
+            if ($parseErrors.Count -gt 0) {
+                throw "Candidate $scriptName has a PowerShell syntax error: $($parseErrors[0].Message)"
+            }
         }
 
         $env:LAB_RESET = "0"

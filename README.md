@@ -58,6 +58,10 @@ node --test tests_race3d.cjs tests_frontend.cjs  # 주행 물리와 화면 회�
 `N1TRO Grand Prix Auto Deploy` 입니다. 예약 시간을 기다리지 않고 확인하려면 Windows 작업 스케줄러에서
 이 작업을 실행하면 됩니다.
 
+외부 공개용 Cloudflare Tunnel 은 `start-cloudflare-tunnel-windows.ps1` 과 예약 작업
+`N1TRO Grand Prix Tunnel` 이 1분마다 상태를 확인하고, Windows 로그인 뒤 꺼져 있으면 다시 켭니다.
+터널 토큰은 명령줄이나 저장소에 두지 않고 현재 Windows 사용자만 복호화할 수 있는 DPAPI 파일로 보관합니다.
+
 ## 실행
 
 Python 3.11 이상만 있으면 됩니다 (외부 패키지, 외부 이미지, 인터넷 연결 모두 필요 없음).
