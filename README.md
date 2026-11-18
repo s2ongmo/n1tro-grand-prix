@@ -54,7 +54,8 @@ python tests.py         # 게임 테스트 36개. 커밋 전에 한 번
 서버를 재시작합니다. `lab/` 변경이 포함된 경우에만 Docker 랩도 다시 빌드하고 검증합니다. 로컬에 추적
 중인 변경이 있거나 테스트가 실패하면 현재 서버를 그대로 유지하며, 로그는
 `%LOCALAPPDATA%\N1TROGrandPrix\auto-deploy.log` 에 남습니다. 운영 PC의 예약 작업 이름은
-`N1TRO Grand Prix Auto Deploy` 입니다.
+`N1TRO Grand Prix Auto Deploy` 입니다. 예약 시간을 기다리지 않고 확인하려면 Windows 작업 스케줄러에서
+이 작업을 실행하면 됩니다.
 
 ## 실행
 
