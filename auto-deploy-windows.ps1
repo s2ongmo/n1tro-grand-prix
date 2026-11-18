@@ -160,26 +160,37 @@ function Test-CandidateCommit {
         $env:LAB_SEARCH_URL = "http://127.0.0.1:1/api/v1/timing/search"
         $env:PYTHONUTF8 = "1"
 
-        foreach ($path in @($TestOutPath, $TestErrPath)) {
-            if (Test-Path -LiteralPath $path) {
-                [IO.File]::Delete($path)
-            }
-        }
-        $testProcess = Start-Process -FilePath $Python -ArgumentList @("-B", "tests.py") `
-            -WorkingDirectory $candidateRoot -WindowStyle Hidden -PassThru `
-            -RedirectStandardOutput $TestOutPath -RedirectStandardError $TestErrPath
+        $startInfo = New-Object Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $Python
+        $startInfo.Arguments = "-B tests.py"
+        $startInfo.WorkingDirectory = $candidateRoot
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $startInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $testProcess = New-Object Diagnostics.Process
+        $testProcess.StartInfo = $startInfo
+        [void]$testProcess.Start()
+        $stdoutTask = $testProcess.StandardOutput.ReadToEndAsync()
+        $stderrTask = $testProcess.StandardError.ReadToEndAsync()
         if (-not $testProcess.WaitForExit(180000)) {
-            Stop-Process -Id $testProcess.Id -Force -ErrorAction SilentlyContinue
+            $testProcess.Kill()
+            $testProcess.WaitForExit()
+            $testProcess.Dispose()
             throw "Candidate tests exceeded the 180 second limit."
         }
         $testProcess.WaitForExit()
-        $testProcess.Refresh()
+        $testOutput = $stdoutTask.Result
+        $testError = $stderrTask.Result
+        $testOutput | Set-Content -LiteralPath $TestOutPath -Encoding utf8
+        $testError | Set-Content -LiteralPath $TestErrPath -Encoding utf8
         $testExitCode = $testProcess.ExitCode
+        $testProcess.Dispose()
         if ($testExitCode -ne 0) {
             $tail = ""
-            if (Test-Path -LiteralPath $TestErrPath) {
-                $tail = ((Get-Content -LiteralPath $TestErrPath -Tail 40) -join " | ")
-            }
+            $tail = (($testError -split "`r?`n" | Select-Object -Last 40) -join " | ")
             throw "Candidate tests failed with exit code $testExitCode. $tail"
         }
     }
