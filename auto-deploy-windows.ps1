@@ -172,12 +172,15 @@ function Test-CandidateCommit {
             Stop-Process -Id $testProcess.Id -Force -ErrorAction SilentlyContinue
             throw "Candidate tests exceeded the 180 second limit."
         }
-        if ($testProcess.ExitCode -ne 0) {
+        $testProcess.WaitForExit()
+        $testProcess.Refresh()
+        $testExitCode = $testProcess.ExitCode
+        if ($testExitCode -ne 0) {
             $tail = ""
             if (Test-Path -LiteralPath $TestErrPath) {
                 $tail = ((Get-Content -LiteralPath $TestErrPath -Tail 40) -join " | ")
             }
-            throw "Candidate tests failed with exit code $($testProcess.ExitCode). $tail"
+            throw "Candidate tests failed with exit code $testExitCode. $tail"
         }
     }
     finally {
