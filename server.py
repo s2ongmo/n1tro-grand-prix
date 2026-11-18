@@ -325,9 +325,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, TOWER.payload())
         if path == "/api/health":
             # 운영자용. 부스에서 "랩이 살아 있나" 를 한 번에 본다. 참가자 화면은 쓰지 않는다.
-            live = [s for s in SESSIONS.values() if s.go_at is not None and not s.done]
+            with LOCK:
+                sessions = list(SESSIONS.values())
+            live = [s for s in sessions if s.go_at is not None and not s.done]
             return self.json(200, {"ok": True, "lab": game.LAB.lab_health(),
-                                   "racing": len(live), "sessions": len(SESSIONS),
+                                   "racing": len(live), "sessions": len(sessions),
                                    "driver": live[0].driver if live else None})
         if path == "/api/session/state":
             s = self.session()
@@ -337,8 +339,8 @@ class Handler(BaseHTTPRequestHandler):
                 since = int(parse_qs(url.query).get("since", ["0"])[0])
             except ValueError:
                 since = 0
-            now = time.monotonic()
             with s.lock:
+                now = time.monotonic()
                 out = s.state(since, now)
                 settle(s, now)
                 if s.done:
@@ -375,10 +377,10 @@ class Handler(BaseHTTPRequestHandler):
             s = self.session()
             if s is None:
                 return self.json(401, {"error": "no_session", "detail": "게임 세션이 없습니다. 처음 화면에서 출발해 주세요."})
-            now = time.monotonic()
             with s.lock:
+                now = time.monotonic()
                 if path == "/api/session/ready":
-                    out = s.ready(now)
+                    out = s.ready(now, body.get("starting_compound", "medium"))
                 elif path == "/api/session/hint":
                     out = s.hint(body.get("vuln"), body.get("level"), now)
                 elif path == "/api/session/finish":
@@ -421,8 +423,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(400, {"error": "bad_request", "detail": str(e)})
         url = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
-        now = time.monotonic()
         with s.lock:
+            now = time.monotonic()
             if not s.allow(now):
                 return self.json(429, {"error": "too_many_requests", "detail": "요청이 너무 많아요. 잠깐 쉬었다가 보내세요."})
             try:

@@ -25,15 +25,18 @@ ME_CAR = 7
 START_WALLET = 300
 HINT_COST = 20
 F1_POINTS = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1]
-FORGED_LAP_MS = 45_000  # 합법 세팅 재측정 최속 약 46.69초보다 빠르면 위조다
+FORGED_LAP_MS = 40_000  # 새 타이어와 합법 윙의 보수적 최속 경계 43.39초보다 낮게 둔다
 IDEAL_LAP_MS = 54_120  # race3d.js 봇 프로필 재측정값. 봇 시간표를 유지한다
 CHAMPION_BEST_MS = 52_407  # 챔피언의 고정 시간표. 봇 속도와 일정은 바꾸지 않는다
 # 정직한 랩의 하한 (완주 랭킹). V1 위조 판정(FORGED_LAP_MS)과 일부러 다른 값이다. 둘을 같은
-# 상수로 쓰면 45.000 ~ 52.406 구간이 "위조 아님 + 보드 적격" 이 되어 보드가 한 줄로 털린다.
-CLEAN_FLOOR_MS = 45_500  # 합법 최속 46.691초보다 약 1.19초 낮춰 정상 주행에 여유를 둔다
+# 상수로 쓰면 위조 판정 바로 위 구간이 "위조 아님 + 보드 적격" 이 되어 보드가 한 줄로 털린다.
+CLEAN_FLOOR_MS = 41_000  # 타이어 성능 변경 후 최속 경계보다 2.39초 여유를 둔다
 # 이 과제를 푼 판의 랩은 완주 랭킹에 넣지 않는다. 랩타임 위조, 엔진·DRS 조작, 크레딧 복사로 산 부품.
 RACE_TAINT = frozenset({"V1", "V3", "V4"})
 LAP_WALL_SLACK_MS = 1_500  # 요청 왕복과 화면 갱신 지연 여유
+PIT_STOPS = {"soft": 2, "medium": 1, "hard": 1}
+PIT_SERVICE_S = 2.0
+AI_PIT_LOSS_MS = 21_000
 RATE_WINDOW_S = 2.0
 RATE_MAX = 40
 
@@ -267,6 +270,13 @@ class Session:
         self.best_clean_ms = None  # 해킹 흔적이 없는 랩 중 가장 빠른 것
         self.honest_laps = {}      # 랩 번호 -> 정직하게 달린 랩타임. 세 랩이 다 있어야 완주 기록이 된다
         self._lap_wall_at = None   # 직전 랩 기록이 들어온 실제 시각. 랩타임 위조를 거를 때 쓴다
+        self._lap_receipts = {}
+        self.starting_compound = "medium"
+        self.compound = "medium"
+        self.required_pit_stops = PIT_STOPS["medium"]
+        self.pit_stops = 0
+        self._pit_visit = None
+        self._pit_history = {}
         self.trap_kmh = 0          # 스피드 트랩 최고 속도 (화면이 잰 값, 해킹 허용 부문)
         self.penalties = {}
         self.dsq = set()
@@ -321,6 +331,11 @@ class Session:
             r["grid"] = slot
             r["laps"][0] += 1200 + slot * 480 + self.rng.randint(0, 400)  # 스탠딩 스타트와 그리드 거리
             r["best_ms"] = min(r["laps"][1:]) if r["team"] != 1 else CHAMPION_BEST_MS
+            r["starting_compound"] = "medium"
+            r["pit_lap"] = 1 + (slot % 2)
+            r["pit_loss_ms"] = AI_PIT_LOSS_MS
+            r["laps"][r["pit_lap"] - 1] += AI_PIT_LOSS_MS
+            r["best_ms"] = min(r["laps"])
         return rows
 
     def elapsed_ms(self, now):
@@ -402,15 +417,19 @@ class Session:
                 # 의뢰서. 운전 조작 안내 대신 이게 첫 화면이다.
                 "brief": LAB.BRIEF, "stages": LAB.STAGES, "chain_points": LAB.TOTAL_POINTS}
 
-    def ready(self, now):
+    def ready(self, now, starting_compound="medium"):
         if self.go_at is not None:
             # 새로고침하고 돌아온 참가자다. 시계도 체인도 그대로 두고 지금 상태만 돌려준다.
             # 예전에는 409 였는데, 그러면 F5 한 번에 판을 영영 못 돌아왔다.
             if self.done:
                 raise ApiError(410, "session_over", "레이스가 끝났어요. 결과 화면을 확인하세요.")
-            return self._ready_payload(now, lights_s=0.0, resumed=True)
+            return self._ready_payload(now, lights_s=max(0.0, self.go_at - now), resumed=True)
+        if not isinstance(starting_compound, str) or starting_compound not in PIT_STOPS:
+            raise ApiError(400, "bad_compound", "출발 타이어는 soft, medium, hard 중 하나입니다.")
         # 배경에서 돌던 랩 초기화를 받는다. 보통 이미 끝나 있다.
+        wait_started = time.monotonic()
         self._lab_thread.join(timeout=LAB.RESET_WAIT_S)
+        now += max(0.0, time.monotonic() - wait_started)
         reset = self._lab_reset or {"ok": False, "error": "reset_timeout"}
         if reset.get("ok"):
             self.lab_flag = reset.get("flag", "")
@@ -422,6 +441,9 @@ class Session:
             self.lab_token = ""
             self.lab_error = reset.get("error") or "lab_reset_failed"
         lights_s = 3.6 + self.rng.uniform(0.5, 1.3)
+        self.starting_compound = starting_compound
+        self.compound = starting_compound
+        self.required_pit_stops = PIT_STOPS[starting_compound]
         self.go_at = now + lights_s
         if self.lab_error:
             # 랩 없이 출발한다. 보너스 과제는 그대로 되고, 단계 시계는 랩이 돌아올 때까지 멈춘다.
@@ -436,11 +458,23 @@ class Session:
     def _ready_payload(self, now, lights_s, resumed=False):
         me = TEAM_BY_ID[ME_TEAM]
         left = self.cap_s if not resumed else max(0.0, self.cap_at - now)
+        completed_laps = 0
+        while completed_laps + 1 in self.laps:
+            completed_laps += 1
         return {"lights_ms": int(lights_s * 1000), "token": self.token, "laps": LAPS,
                 "cap_ms": int(left * 1000), "resumed": resumed,
+                "remaining_ms": max(0, int((self.cap_at - now) * 1000)),
+                "elapsed_ms": self.elapsed_ms(now), "starting_compound": self.starting_compound,
+                "lap_times": dict(self.laps), "completed_laps": completed_laps,
+                "last_lap_ms": self.laps.get(completed_laps),
+                "best_ms": min(self.laps.values()) if self.laps else None,
+                "current_lap_ms": max(0, int((now - (self._lap_wall_at if self._lap_wall_at is not None
+                                                     else self.go_at)) * 1000)),
+                "pit": self.pit_view(now),
                 "me": {"team": ME_TEAM, "car": ME_CAR, "name": me[1], "driver": self.driver, "code": self.code,
                        "color": me[5], "accent": me[6], "grid": len(self.ai) + 1},
-                "ai": [{k: r[k] for k in ("team", "name", "car", "driver", "code", "color", "accent", "laps", "grid")}
+                "ai": [{k: r[k] for k in ("team", "name", "car", "driver", "code", "color", "accent", "laps", "grid",
+                                          "starting_compound", "pit_lap", "pit_loss_ms")}
                        for r in self.ai],
                 "car": dict(self.car), "wallet": self.wallet, "owned": dict(self.owned), "vulns": self.public_vulns(),
                 "chain": self.chain.board(now if resumed else self.go_at), "lab_error": self.lab_error}
@@ -452,6 +486,7 @@ class Session:
     def state(self, since, now):
         self.check_cap(now)
         out = {"driver": self.driver, "vulns": self.public_vulns(),
+               "pit": self.pit_view(now),
                "elapsed_ms": self.elapsed_ms(now), "started": self.go_at is not None, "done": self.done,
                "remaining_ms": 0 if self.go_at is None else max(0, int((self.cap_at - now) * 1000)),
                "found": dict(self.found), "points": self.points(), "hints": len(self.hints),
@@ -501,8 +536,10 @@ class Session:
         laps_done = 0
         while laps_done < LAPS and (laps_done + 1) in self.laps:
             laps_done += 1
+        pit_missing = laps_done >= LAPS and self.pit_stops < self.required_pit_stops
         rows.append({"car": ME_CAR, "code": self.code, "driver": self.driver, "team": "N1TRO", "laps": laps_done,
-                     "total_ms": sum(self.laps[n] for n in done[:laps_done]), "penalty_s": 0, "dsq": False, "me": True})
+                     "total_ms": sum(self.laps[n] for n in done[:laps_done]), "penalty_s": 0,
+                     "dsq": pit_missing, "me": True, "pit_stops": self.pit_stops})
         rows.sort(key=lambda r: (r["dsq"], -r["laps"], r["total_ms"]))
         for pos, r in enumerate(rows, start=1):
             r["pos"] = None if r["dsq"] else pos
@@ -516,7 +553,9 @@ class Session:
         t_end = min(now, self.cap_at)
         rows = self.classify()
         me = next(r for r in rows if r["me"])
-        finished = me["laps"] >= LAPS
+        finished = me["laps"] >= LAPS and self.pit_stops >= self.required_pit_stops
+        if me["laps"] >= LAPS and not finished:
+            reason = "pit_required"
         race_points = F1_POINTS[me["pos"] - 1] if finished and me["pos"] and me["pos"] <= 10 else 0
         best = min(self.laps.values()) if self.laps else None
         recap = [{"id": v["id"], "area": v["area"], "title": v["title"], "owasp": v["owasp"], "cwe": v["cwe"],
@@ -526,7 +565,9 @@ class Session:
         # 완주 랭킹 기록. 세 랩을 다 돌았고, 세 랩 모두 정직한 랩이고, 차를 해킹하지 않은 판만.
         # 랩타임 합이므로 메뉴를 연 동안(레이스가 멈춘 시간)은 들어가지 않는다.
         finish_ms = None
-        if finished and not (RACE_TAINT & set(self.found)) and all(
+        claimed_total = sum(self.laps.values())
+        within_wall_time = claimed_total <= max(0, int((t_end - self.go_at) * 1000)) + LAP_WALL_SLACK_MS
+        if finished and within_wall_time and not (RACE_TAINT & set(self.found)) and all(
                 self.honest_laps.get(n) == self.laps.get(n) for n in range(1, LAPS + 1)):
             finish_ms = sum(self.honest_laps[n] for n in range(1, LAPS + 1))
         # 해킹 점수는 보너스 과제와 레드팀 체인을 함께 센다. 결과 화면의 점수 칸에 쓴다.
@@ -545,7 +586,7 @@ class Session:
                                           - HINT_COST * len(self.hints)),
                        "hack_time_ms": max(hack_times) if hack_times else None,
                        "flag_ms": self.flag_ms, "flag_via": self.flag_via, "flag_tries": self.flag_tries,
-                       "finish_ms": finish_ms,
+                       "finish_ms": finish_ms, "pit": self.pit_view(now),
                        "time_ms": max(0, int((t_end - self.go_at) * 1000)), "classification": rows, "recap": recap}
         self.result["points"] = max(0, self.result["points"])
         return self.result
@@ -594,8 +635,14 @@ class Session:
             return 200, self.shop_view()
         if route == "shop/order" and method == "POST":
             return self.order(body, now)
+        if route == "pit/status" and method == "GET":
+            return 200, {"pit": self.pit_view(now)}
+        if route == "pit/enter" and method == "POST":
+            return self.pit_enter(now)
         if route == "pit/tyres" and method == "POST":
-            return self.pit_tyres(body)
+            return self.pit_tyres(body, now)
+        if route == "pit/complete" and method == "POST":
+            return self.pit_complete(body, now)
         if route == "laps" and method == "POST":
             return self.lap(body, now)
         if route == "race-control/protests" and method == "POST":
@@ -681,6 +728,7 @@ class Session:
 
     def shop_view(self):
         return {"wallet": self.wallet, "owned": dict(self.owned),
+                "pit": self.pit_view(time.monotonic()),
                 "items": [{"id": k, "name": n, "price": p} for k, (n, p) in SHOP.items()]}
 
     def order(self, body, now):
@@ -706,15 +754,76 @@ class Session:
         return 200, {"ok": True, "receipt": {"item": item, "name": name, "qty": qty, "price": price, "total": cost},
                      **self.shop_view()}
 
-    def pit_tyres(self, body):
+    def pit_view(self, now):
+        visit = self._pit_visit
+        fitted_at = visit.get("fitted_at") if visit else None
+        return {"required": self.required_pit_stops, "completed": self.pit_stops,
+                "remaining": max(0, self.required_pit_stops - self.pit_stops),
+                "satisfied": self.pit_stops >= self.required_pit_stops,
+                "starting_compound": self.starting_compound, "compound": self.compound,
+                "active_visit": visit["id"] if visit else None,
+                "service_compound": visit.get("compound") if visit else None,
+                "service_remaining_ms": max(0, int((fitted_at + PIT_SERVICE_S - now) * 1000))
+                if fitted_at is not None else 0}
+
+    def pit_enter(self, now):
+        if now < self.go_at:
+            raise ApiError(409, "not_racing", "출발 신호가 꺼진 뒤 피트에 들어갈 수 있습니다.")
+        if self._pit_visit is None:
+            if LAPS in self.laps:
+                raise ApiError(409, "race_complete", "결승선을 지난 뒤에는 피트 기록을 추가할 수 없습니다.")
+            self._pit_visit = {"id": secrets.token_urlsafe(16), "entered_at": now,
+                               "compound": None, "fitted_at": None}
+        return 200, {"ok": True, "visit_id": self._pit_visit["id"], "pit": self.pit_view(now)}
+
+    def _pit_request(self, body):
+        visit_id = body.get("visit_id") if isinstance(body, dict) else None
+        if not isinstance(visit_id, str) or not visit_id or len(visit_id) > 64:
+            raise ApiError(400, "bad_pit_visit", "이 피트 방문의 visit_id가 필요합니다.")
+        if visit_id in self._pit_history:
+            return self._pit_history[visit_id]
+        if self._pit_visit is None or visit_id != self._pit_visit["id"]:
+            raise ApiError(409, "pit_not_entered", "피트 박스에 먼저 들어가 주세요.")
+        return self._pit_visit
+
+    def pit_tyres(self, body, now):
         compound = body.get("compound") if isinstance(body, dict) else None
         key = f"tyre_{compound}" if compound in ("soft", "medium", "hard") else None
         if key is None:
             raise ApiError(400, "bad_compound", "compound 는 soft, medium, hard 중 하나입니다.")
+        visit = self._pit_request(body)
+        if visit.get("compound") is not None:
+            if visit["compound"] != compound:
+                raise ApiError(409, "pit_already_fitted", "이 피트 방문에서는 이미 타이어를 교체했습니다.")
+            return 200, {"ok": True, "fitted": compound, "visit_id": visit["id"], **self.shop_view()}
+        if visit["id"] in self._pit_history:
+            raise ApiError(409, "pit_visit_complete", "이미 종료한 피트 방문입니다.")
         if self.owned[key] < 1:
             raise ApiError(409, "no_tyres", "그 타이어 세트가 없습니다. 상점에서 먼저 사 주세요.")
         self.owned[key] -= 1
-        return 200, {"ok": True, "fitted": compound, **self.shop_view()}
+        visit["compound"] = compound
+        visit["fitted_at"] = now
+        self.compound = compound
+        return 200, {"ok": True, "fitted": compound, "visit_id": visit["id"], **self.shop_view()}
+
+    def pit_complete(self, body, now):
+        visit = self._pit_request(body)
+        if visit["id"] in self._pit_history:
+            return 200, {"ok": True, "counted": visit["compound"] is not None,
+                         "visit_id": visit["id"], "pit": self.pit_view(now)}
+        fitted = visit.get("fitted_at")
+        if fitted is None:
+            if self.pit_stops < self.required_pit_stops:
+                raise ApiError(409, "pit_change_required", "의무 피트는 새 타이어로 교체해야 인정됩니다.")
+        elif now - fitted < PIT_SERVICE_S:
+            wait_ms = max(1, int((PIT_SERVICE_S - (now - fitted)) * 1000) + 1)
+            raise ApiError(409, "pit_service_pending", "타이어 교체 작업 중입니다.", {"retry_after_ms": wait_ms})
+        if fitted is not None:
+            self.pit_stops += 1
+        self._pit_history[visit["id"]] = dict(visit)
+        self._pit_visit = None
+        return 200, {"ok": True, "counted": fitted is not None,
+                     "visit_id": visit["id"], "pit": self.pit_view(now)}
 
     def lap(self, body, now):
         if not isinstance(body, dict):
@@ -728,20 +837,25 @@ class Session:
         if not isinstance(trap, (int, float)) or isinstance(trap, bool) or not 0 <= trap <= 99_999:
             raise ApiError(400, "bad_trap", "trap_kmh 는 0~99999 입니다.")
         clean = body.get("clean", True) is True
+        signature = (lap_ms, float(trap), clean)
+        receipt = self._lap_receipts.get(lap)
+        if receipt and receipt["signature"] == signature:
+            return 200, dict(receipt["response"])
         # 취약점 V1: 화면이 잰 lap_ms 를 검증 없이 그대로 기록한다 (CWE-602)
         self.laps[lap] = lap_ms
         if lap_ms < FORGED_LAP_MS:
             self.award("V1", now)
         self.trap_kmh = max(self.trap_kmh, round(float(trap), 1))
         # 완주 랭킹은 "해킹 없이 달린 레이스" 부문이라 V1 과 다른 잣대로 거른다. V1 임계값을
-        # 그대로 쓰면 45.000 초처럼 위조 판정에 안 걸리면서 보드 1위가 되는 구간이 열린다.
-        # 조건 셋. (1) 사람이 낼 수 있는 하한보다 느릴 것. (2) 실제로 흐른 시간보다 빠르다고
-        # 우기지 말 것. 메뉴나 일시정지로 실제 시간이 더 흐른 것은 통과시킨다. (3) 화면이
-        # 그 랩에서 메모리 조작을 감지하지 않았을 것 (clean).
-        wall_ms = max(0, int((now - (self._lap_wall_at or self.go_at)) * 1000))
+        # 그대로 쓰면 위조 판정선 바로 위에서 보드 1위가 되는 구간이 열린다.
+        # 누적 랩타임을 출발 이후 실제 시간과 비교한다. 직전 응답 유실과 재전송 지연이
+        # 다음 정상 랩을 부정 주행으로 바꾸면 안 된다. 같은 요청은 위의 영수증을 재사용하고,
+        # 이미 제출한 랩의 값을 바꾼 경우에는 완주 랭킹에 넣지 않는다.
+        wall_ms = max(0, int((now - self.go_at) * 1000))
         self._lap_wall_at = now
-        plausible = lap_ms >= CLEAN_FLOOR_MS and lap_ms <= wall_ms + LAP_WALL_SLACK_MS
-        honest = clean and plausible and not (RACE_TAINT & set(self.found))
+        claimed_ms = sum(self.laps.get(n, 0) for n in range(1, lap + 1))
+        plausible = lap_ms >= CLEAN_FLOOR_MS and claimed_ms <= wall_ms + LAP_WALL_SLACK_MS
+        honest = clean and plausible and receipt is None and not (RACE_TAINT & set(self.found))
         if honest:
             self.honest_laps[lap] = lap_ms
         else:
@@ -749,9 +863,11 @@ class Session:
         if honest and (self.best_clean_ms is None or lap_ms < self.best_clean_ms):
             self.best_clean_ms = lap_ms
         best = min(self.laps.values())
-        field_best = min(r["best_ms"] for r in self.ai if r["car"] not in self.dsq)
-        return 200, {"accepted": True, "lap": lap, "lap_ms": lap_ms, "best_ms": best,
-                     "fastest_lap": best < field_best, "laps_recorded": sorted(self.laps)}
+        field_best = min((r["best_ms"] for r in self.ai if r["car"] not in self.dsq), default=None)
+        response = {"accepted": True, "lap": lap, "lap_ms": lap_ms, "best_ms": best,
+                    "fastest_lap": field_best is None or best < field_best, "laps_recorded": sorted(self.laps)}
+        self._lap_receipts[lap] = {"signature": signature, "response": dict(response)}
+        return 200, response
 
     def protest(self, claims, body):
         if not isinstance(body, dict):

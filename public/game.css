@@ -54,13 +54,14 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 .brief-text h3 { margin: 0 0 8px; font-size: 15px; color: var(--orange); }
 .brief-text ul { margin: 0 0 16px; padding-left: 18px; line-height: 1.7; font-size: 14px; }
 .keylist { list-style: none; padding: 0 !important; }
-.starttyres { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin: 0 0 14px; }
+.starttyres { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin: 0 0 10px; }
 .starttyre { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 2px solid transparent; border-radius: 10px; background: rgba(255, 255, 255, .05); text-align: left; }
 .starttyre:hover { background: rgba(255, 255, 255, .09); }
 .starttyre.on { border-color: var(--orange); background: rgba(253, 91, 11, .14); }
 .starttyre i { width: 27px; height: 27px; flex: 0 0 auto; border: 5px solid var(--c); border-radius: 50%; background: #111; box-shadow: inset 0 0 0 3px #252525; }
 .starttyre.soft { --c: #ff3b30; } .starttyre.medium { --c: #ffd23f; } .starttyre.hard { --c: #f2f2f2; }
 .starttyre span { display: grid; } .starttyre small { color: var(--muted); font-size: 11px; }
+.strategy-note { margin: 0 0 16px; padding: 9px 12px; border-left: 3px solid var(--orange); border-radius: 6px; background: rgba(253, 91, 11, .08); color: var(--ink); font-size: 12px; line-height: 1.6; }
 
 /* HUD: 순위 타워 */
 #hud { position: absolute; inset: 0; pointer-events: none; }
@@ -90,13 +91,18 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 .lbrow b.hurry { color: var(--red); animation: blink 1s infinite; }
 .lbrow.delta { border-top: 1px solid rgba(255, 255, 255, .08); margin-top: 3px; padding-top: 6px; }
 #lapdelta.gain { color: var(--green); } #lapdelta.loss { color: var(--red); }
+.lbrow.pit-rule { border-top: 1px solid var(--line); margin-top: 3px; padding-top: 6px; }
+#pitstatus { color: var(--yellow); }
+#pitstatus.complete { color: var(--green); }
+.pitnote { display: block; color: var(--muted); font: 11px/1.4 'Malgun Gothic', sans-serif; text-align: right; }
+.pitnote.urgent { color: var(--yellow); font-weight: 800; }
 .secs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin: 6px 0 8px; }
 .secs i { height: 5px; border-radius: 3px; background: rgba(255, 255, 255, .15); }
 .secs i.g { background: var(--green); } .secs i.y { background: var(--yellow); } .secs i.p { background: var(--purple); }
 .secs i.now { background: rgba(255, 255, 255, .55); animation: blink 1s infinite; }
 @keyframes blink { 50% { opacity: .35; } }
 
-.mini { position: absolute; right: 18px; top: 262px; width: 200px; height: 180px; background: rgba(8, 8, 12, .55); border-radius: 12px; border: 1px solid var(--line); }
+.mini { position: absolute; right: 18px; top: 302px; width: 200px; height: 180px; background: rgba(8, 8, 12, .55); border-radius: 12px; border: 1px solid var(--line); }
 
 /* HUD: 대시보드 */
 .dash { position: absolute; right: 18px; bottom: 18px; width: 290px; padding: 12px 16px 14px; background: var(--glass); border-radius: 14px;
@@ -160,6 +166,9 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 .menuhead img { width: 30px; }
 .menuhead b { font-size: 18px; font-style: italic; }
 .menuhead span { margin-left: auto; color: var(--muted); font-size: 13px; }
+.menuhead small { display: block; color: var(--muted); font-size: 11px; font-style: normal; margin-top: 3px; }
+.menuhead span { text-align: right; }
+.menuhead strong { color: var(--yellow); font: 800 20px var(--num); }
 .menubody { display: grid; grid-template-columns: 210px 1fr; min-height: 0; }
 #menunav { display: flex; flex-direction: column; gap: 4px; padding: 14px; border-right: 1px solid var(--line); }
 #menunav button { text-align: left; padding: 11px 14px; border-radius: 8px; font-weight: 700; }
@@ -247,6 +256,8 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 .pit { background: linear-gradient(90deg, transparent 45%, rgba(0, 0, 0, .45)); backdrop-filter: none; place-items: center end; padding-right: 24px; }
 .pitcard { width: min(440px, 92vw); max-height: 90vh; overflow: auto; padding: 22px 24px; border-radius: 16px; background: var(--glass); border: 1px solid var(--line); }
 .pitcard h2 { margin: 0 0 6px; font-style: italic; }
+.pitcard .pit-clock { float: right; color: var(--yellow); font: 800 20px var(--num); }
+.pitcard .pit-progress { margin: 10px 0; padding: 8px 10px; border-radius: 8px; background: rgba(255, 210, 63, .09); color: var(--yellow); font-size: 13px; }
 .tyres { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px 0; }
 .tyrebtn { display: grid; justify-items: center; gap: 4px; padding: 12px 6px; border-radius: 12px; background: rgba(255, 255, 255, .05); border: 2px solid transparent; }
 .tyrebtn i { width: 42px; height: 42px; border-radius: 50%; background: #111; border: 6px solid var(--c); box-shadow: inset 0 0 0 4px #222; }
@@ -289,7 +300,8 @@ kbd { display: inline-block; min-width: 26px; padding: 2px 7px; margin: 0 2px; b
 .toast.out { opacity: 0; transition: .4s; }
 
 @media (max-height: 760px) {
-  .mini { display: none; }
+  .mini { left: 18px; right: auto; top: auto; bottom: 18px; width: 120px; height: 108px; }
+  .radio { left: 150px; bottom: 18px; width: min(300px, 32vw); }
   .tower .trow { padding: 3px 10px; font-size: 13px; }
   .dash { width: 260px; }
   .speedrow #spd { font-size: 44px; }
