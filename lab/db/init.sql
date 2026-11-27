@@ -25,7 +25,7 @@ INSERT INTO timing (pos, driver, team, best_lap, hidden) VALUES
 -- 1단계의 보상. ' OR 1=1 -- 를 넣으면 이 줄이 보이고, 2단계로 가는 단서가 됩니다.
 INSERT INTO timing (pos, driver, team, best_lap, hidden) VALUES
     (99, '[레이스 컨트롤 메모]', 'RACE CONTROL',
-     'TODO: 검색 API 가 아직 postgres 슈퍼유저로 DB 에 붙습니다. 권한 낮추기 다음 주로 미룸. 점검 출력은 접속마다 생기는 maint_out 표에 담아 쓰세요.', true),
+     'TODO: 검색 API 가 아직 postgres 슈퍼유저로 DB 에 붙습니다. PostgreSQL 장비 점검은 COPY FROM PROGRAM 기능을 씁니다. 출력은 접속마다 생기는 maint_out 표에 담고 SELECT 로 다시 읽으세요.', true),
     (98, '[레이스 컨트롤 메모]', 'RACE CONTROL',
      '장비 점검 경로는 DB 서버에서 직접 확인하세요. 운영 메모는 postgres 홈에 있습니다.', true);
 

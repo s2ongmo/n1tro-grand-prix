@@ -302,6 +302,13 @@ class RaceTests(unittest.TestCase):
         import lab_link
         return lab_link.lab_health().get("ok") is True
 
+    def test_s2_clue_is_versioned_and_secret_free(self):
+        text = (HERE / "lab" / "db" / "init.sql").read_text(encoding="utf-8")
+        for clue in ("COPY FROM PROGRAM", "maint_out", "SELECT"):
+            self.assertIn(clue, text)
+        for secret in ("DESIGN_TOKEN=", "DESIGN_URL=", "TEAM_N1TRO{", "dsn_"):
+            self.assertNotIn(secret, text)
+
     def test_chain_entry_is_the_search_box(self):
         if not self.lab_up():
             self.skipTest("부스 랩이 떠 있지 않습니다. lab/reset.py 로 띄우고 다시 돌리세요.")
@@ -310,6 +317,9 @@ class RaceTests(unittest.TestCase):
         st, out, _ = c.req("GET", "/api/v1/standings?driver=")
         self.assertEqual(st, 200)
         self.assertEqual(len(out["rows"]), 10)              # 보이는 드라이버 10명
+        normal_blob = "\n".join(str(cell) for row in out["rows"] for cell in row)
+        self.assertNotIn("COPY FROM PROGRAM", normal_blob)  # 숨은 행을 꺼내기 전에는 단서도 안 보인다
+        self.assertNotIn("maint_out", normal_blob)
         self.assertEqual(out["chain"]["done"], 0)           # 평범한 검색은 진행 없음
         self.assertEqual(out["chain"]["current"], "S1")
         self.assertFalse(out["chain"]["shell_unlocked"])
@@ -324,8 +334,15 @@ class RaceTests(unittest.TestCase):
         st, out, _ = c.req("GET", "/api/v1/standings?driver=" + quote("' OR 1=1 --", safe=""))
         self.assertEqual(st, 200)
         self.assertTrue(any("레이스 컨트롤 메모" in str(c2) for r in out["rows"] for c2 in r))
+        clue_blob = "\n".join(str(cell) for row in out["rows"] for cell in row)
+        for clue in ("COPY FROM PROGRAM", "maint_out", "SELECT"):
+            self.assertIn(clue, clue_blob)
+        for secret in ("DESIGN_TOKEN=", "DESIGN_URL=", "TEAM_N1TRO{", "dsn_"):
+            self.assertNotIn(secret, clue_blob)
         self.assertEqual(out["chain"]["done"], 1)
         self.assertEqual(out["chain"]["current"], "S2")
+        self.assertEqual(out["chain"]["points"], 200)
+        self.assertTrue(all(not stage["hints"] for stage in out["chain"]["stages"]))
 
     def test_chain_shell_is_gated_on_stage_two(self):
         if not self.lab_up():

