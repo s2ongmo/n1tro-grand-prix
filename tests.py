@@ -117,27 +117,6 @@ class RaceTests(unittest.TestCase):
     def _session(self, driver):
         return next(s for s in reversed(list(server.SESSIONS.values())) if s.driver == driver)
 
-    def _pit_stop(self, client, driver, compound="hard"):
-        session = self._session(driver)
-        age_session(driver, 5)
-        if session.owned["tyre_" + compound] < 1:
-            self.assertEqual(client.api("POST", "/api/v1/shop/order", {"item": "tyre_" + compound, "qty": 1})[0], 200)
-        st, entered, _ = client.api("POST", "/api/v1/pit/enter", {})
-        self.assertEqual(st, 200, entered)
-        visit = entered["visit_id"]
-        st, fitted, _ = client.api("POST", "/api/v1/pit/tyres", {"compound": compound, "visit_id": visit})
-        self.assertEqual(st, 200, fitted)
-        with session.lock:
-            session._pit_visit["fitted_at"] -= game.PIT_SERVICE_S + 0.1
-        st, completed, _ = client.api("POST", "/api/v1/pit/complete", {"visit_id": visit})
-        self.assertEqual(st, 200, completed)
-        return visit, completed
-
-    def _fulfill_pits(self, client, driver):
-        session = self._session(driver)
-        while session.pit_stops < session.required_pit_stops:
-            self._pit_stop(client, driver)
-
     # 기본 -----------------------------------------------------------------
 
     def test_static_and_headers(self):
@@ -273,26 +252,16 @@ class RaceTests(unittest.TestCase):
         st, out, _ = c.api("POST", "/api/v1/shop/order", {"item": "n1tro", "qty": 1})
         self.assertEqual(st, 402)
         self.assertIn("보유 300", out["detail"])
-        self.assertEqual(c.api("POST", "/api/v1/shop/order", {"item": "tyre_soft", "qty": 1.5})[0], 400)
-        self.assertEqual(c.api("POST", "/api/v1/shop/order", {"item": "tyre_soft", "qty": 0})[0], 400)
-        st, out, _ = c.api("POST", "/api/v1/shop/order", {"item": "tyre_soft", "qty": 1})
-        self.assertEqual((st, out["wallet"]), (200, 180))
+        self.assertEqual(c.api("POST", "/api/v1/shop/order", {"item": "brake_duct", "qty": 1.5})[0], 400)
+        self.assertEqual(c.api("POST", "/api/v1/shop/order", {"item": "brake_duct", "qty": 0})[0], 400)
+        st, out, _ = c.api("POST", "/api/v1/shop/order", {"item": "brake_duct", "qty": 1})
+        self.assertEqual((st, out["wallet"], out["owned"]["brake_duct"]), (200, 230, 1))
         self.assertNotIn("V4", c.found())
-        st, out, _ = c.api("POST", "/api/v1/shop/order", {"item": "tyre_hard", "qty": -100})
-        self.assertEqual((st, out["wallet"]), (200, 7180))
+        st, out, _ = c.api("POST", "/api/v1/shop/order", {"item": "brake_duct", "qty": -100})
+        self.assertEqual((st, out["wallet"], out["owned"]["brake_duct"]), (200, 7230, -99))
         self.assertIn("V4", c.found())
         st, out, _ = c.api("POST", "/api/v1/shop/order", {"item": "n1tro", "qty": 1})
-        self.assertEqual((st, out["owned"]["n1tro"]), (200, 1))
-        age_session("테스터", 5)
-        visit = c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
-        st, out, _ = c.api("POST", "/api/v1/pit/tyres", {"compound": "soft", "visit_id": visit})
-        self.assertEqual((st, out["owned"]["tyre_soft"]), (200, 0))
-        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", {"compound": "soft", "visit_id": visit})[0], 200)
-        with self._session("테스터").lock:
-            self._session("테스터")._pit_visit["fitted_at"] -= game.PIT_SERVICE_S + 0.1
-        c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})
-        next_visit = c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
-        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", {"compound": "soft", "visit_id": next_visit})[0], 409)
+        self.assertEqual((st, out["wallet"], out["owned"]["n1tro"]), (200, 2230, 1))
 
     # 레드팀 체인 -------------------------------------------------------------
     # V5 는 체인 1단계로 옮겼다. 검색은 이제 lab/ 의 PostgreSQL 로 간다.
@@ -621,7 +590,6 @@ class RaceTests(unittest.TestCase):
         """
         for name, lap_ms in (("임계값", 45000), ("빠른주장", 60000)):
             c = self.race(name)
-            self._fulfill_pits(c, name)
             for lap in range(1, game.LAPS + 1):
                 age_session(name, 3)  # 실제로는 랩마다 3초밖에 안 지났다
                 c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": lap_ms})
@@ -696,7 +664,6 @@ class RaceTests(unittest.TestCase):
 
     def test_finish_classification_and_tower(self):
         c = self.race("정직")
-        self._fulfill_pits(c, "정직")
         for lap in range(1, game.LAPS + 1):
             age_session("정직", 81 * lap)
             c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 80000})
@@ -712,7 +679,6 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(c.api("GET", "/api/v1/me")[0], 410)  # 끝난 세션의 게임 API 는 닫힌다
 
         h = self.race("해커")
-        self._fulfill_pits(h, "해커")
         claims = {"sub": "해커", "team": 7, "car": 7, "role": "race_control"}
         tok = f"{b64({'alg': 'none'})}.{b64(claims)}."
         h.api("POST", "/api/v1/race-control/penalties", {"car": 1, "action": "black_flag"}, tok)
@@ -765,7 +731,6 @@ class RaceTests(unittest.TestCase):
 
     def _laps(self, client, driver, laps):
         """(lap_ms, clean) 목록을 랩마다 실제로 그만큼 흐른 것처럼 보낸다."""
-        self._fulfill_pits(client, driver)
         cumulative_ms = 0
         for n, (lap_ms, clean) in enumerate(laps, start=1):
             cumulative_ms += lap_ms
@@ -854,7 +819,6 @@ class RaceTests(unittest.TestCase):
 
     def test_out_of_order_laps_cannot_bypass_total_wall_time(self):
         c = self.race("역순")
-        self._fulfill_pits(c, "역순")
         age_session("역순", 61)
         for lap in (3, 2, 1):
             c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 60000})
@@ -871,13 +835,13 @@ class RaceTests(unittest.TestCase):
         session._lab_thread = Wait()
         session._lab_reset = {"ok": False, "error": "test_lab_down"}
         with patch.object(game.time, "monotonic", side_effect=[100.0, 115.0]):
-            ready = session.ready(100.0, "hard")
+            ready = session.ready(100.0)
         self.assertGreaterEqual(session.go_at, 119.1)
         self.assertLessEqual(session.go_at, 119.9)
         self.assertAlmostEqual(session.cap_at - session.go_at, 600)
         self.assertGreaterEqual(ready["remaining_ms"], 604000)
         self.assertEqual(ready["elapsed_ms"], 0)
-        self.assertEqual(ready["pit"]["required"], 1)
+        self.assertNotIn("pit", ready)
         session.close()
 
     def test_ready_resume_preserves_remaining_red_lights(self):
@@ -885,14 +849,14 @@ class RaceTests(unittest.TestCase):
         try:
             session._lab_thread.join(timeout=1)
             with patch.object(game.time, "monotonic", return_value=100.0):
-                session.ready(100.0, "soft")
+                session.ready(100.0)
             go_at, cap_at = session.go_at, session.cap_at
-            during = session.ready(go_at - 1.25, "hard")
+            during = session.ready(go_at - 1.25)
             self.assertTrue(during["resumed"])
             self.assertEqual(during["lights_ms"], 1250)
             self.assertEqual(during["remaining_ms"], 601250)
             self.assertEqual(during["elapsed_ms"], 0)
-            self.assertEqual(during["starting_compound"], "soft")
+            self.assertEqual(during["starting_compound"], "medium")
             self.assertEqual((session.go_at, session.cap_at), (go_at, cap_at))
             after = session.ready(go_at + 0.25)
             self.assertEqual(after["lights_ms"], 0)
@@ -901,98 +865,52 @@ class RaceTests(unittest.TestCase):
         finally:
             session.close()
 
-    def test_starting_tyre_sets_pit_requirement(self):
-        for compound, required in (("soft", 2), ("medium", 1), ("hard", 1)):
+    def test_ready_uses_fixed_medium_and_ignores_compound_body(self):
+        for compound in ("soft", "medium", "hard"):
             c = self.race(compound, compound)
-            self.assertEqual(c.ready["starting_compound"], compound)
-            self.assertEqual(c.ready["pit"]["required"], required)
-            self.assertEqual(c.ready["pit"]["completed"], 0)
+            self.assertEqual(c.ready["starting_compound"], "medium")
+            self.assertNotIn("pit", c.ready)
+            self.assertTrue(all("pit_lap" not in row and "pit_loss_ms" not in row for row in c.ready["ai"]))
+            self.assertNotIn("pit", c.req("GET", "/api/session/state")[1])
+            self.assertNotIn("pit", c.api("GET", "/api/v1/shop")[1])
             resumed = c.req("POST", "/api/session/ready", {"starting_compound": "hard"})[1]
             self.assertTrue(resumed["resumed"])
-            self.assertEqual(resumed["starting_compound"], compound)
-            self.assertEqual(resumed["pit"]["required"], required)
+            self.assertEqual(resumed["starting_compound"], "medium")
+            self.assertNotIn("pit", resumed)
         c = Client(self.port)
         c.req("POST", "/api/session/start", {"driver": "잘못된타이어"})
-        self.assertEqual(c.req("POST", "/api/session/ready", {"starting_compound": []})[0], 400)
+        st, ready, _ = c.req("POST", "/api/session/ready", {"starting_compound": []})
+        self.assertEqual((st, ready["starting_compound"]), (200, "medium"))
 
-    def test_pit_service_is_idempotent_and_requires_crew_time(self):
-        c = self.race("피트")
-        s = age_session("피트", 5)
-        entered = c.api("POST", "/api/v1/pit/enter", {})[1]
-        visit = entered["visit_id"]
-        self.assertEqual(c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"], visit)
-        self.assertEqual(c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})[0], 409)
-        fit = {"compound": "hard", "visit_id": visit}
-        st, first, _ = c.api("POST", "/api/v1/pit/tyres", fit)
-        self.assertEqual((st, first["owned"]["tyre_hard"]), (200, 0))
-        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", fit)[1]["owned"]["tyre_hard"], 0)
-        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", {"compound": "medium", "visit_id": visit})[0], 409)
-        st, waiting, _ = c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})
-        self.assertEqual((st, waiting["error"]), (409, "pit_service_pending"))
-        self.assertGreater(waiting["retry_after_ms"], 0)
-        self.assertEqual(s.pit_stops, 0)
-        with s.lock:
-            s._pit_visit["fitted_at"] -= game.PIT_SERVICE_S + 0.1
-        st, completed, _ = c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})
-        self.assertEqual((st, completed["pit"]["completed"]), (200, 1))
-        self.assertEqual(c.api("POST", "/api/v1/pit/complete", {"visit_id": visit})[1]["pit"]["completed"], 1)
-        self.assertEqual(c.api("POST", "/api/v1/pit/tyres", fit)[1]["owned"]["tyre_hard"], 0)
-        self.assertEqual(s.pit_stops, 1)
-        # 정상 의무 정비 이후 선택적인 무교체 방문은 횟수를 늘리지 않는다.
-        empty = c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
-        self.assertFalse(c.api("POST", "/api/v1/pit/complete", {"visit_id": empty})[1]["counted"])
-        self.assertEqual(s.pit_stops, 1)
+    def test_removed_pit_api_routes_return_404(self):
+        c = self.race("피트없음")
+        requests = (
+            ("GET", "/api/v1/pit/status", None),
+            ("POST", "/api/v1/pit/enter", {}),
+            ("POST", "/api/v1/pit/tyres", {"compound": "hard", "visit_id": "removed"}),
+            ("POST", "/api/v1/pit/complete", {"visit_id": "removed"}),
+        )
+        for method, path, body in requests:
+            st, out, _ = c.api(method, path, body)
+            self.assertEqual((st, out["error"]), (404, "not_found"), path)
 
-    def test_pit_visit_cannot_be_shared_or_fitted_outside_pit(self):
-        a, b = self.race("피트에이"), self.race("피트비")
-        age_session("피트에이", 5)
-        age_session("피트비", 5)
-        self.assertEqual(a.api("POST", "/api/v1/pit/tyres", {"compound": "hard"})[0], 400)
-        visit = a.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
-        self.assertEqual(b.api("POST", "/api/v1/pit/tyres", {"compound": "hard", "visit_id": visit})[0], 409)
-        self.assertEqual(b.api("POST", "/api/v1/pit/complete", {"visit_id": visit})[0], 409)
-
-    def test_soft_requires_two_completed_tyre_changes(self):
-        c = self.race("소프트한번", "soft")
-        self._pit_stop(c, "소프트한번", "hard")
-        cumulative = 0
-        for lap in range(1, game.LAPS + 1):
-            cumulative += 60000
-            age_session("소프트한번", cumulative / 1000 + 1)
-            c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 60000})
-        result = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
-        self.assertFalse(result["finished"])
-        self.assertEqual(result["reason"], "pit_required")
-        self.assertEqual(result["race_points"], 0)
-        self.assertIsNone(result["finish_ms"])
-        self.assertIsNone(result["race_pos"])
-        self.assertEqual((result["pit"]["required"], result["pit"]["completed"]), (2, 1))
-        self.assertEqual(c.req("GET", "/api/tower")[1]["boards"]["finish"], [])
-        d = self.race("소프트두번", "soft")
-        self._laps(d, "소프트두번", [(60000, True)] * game.LAPS)
-        result = d.req("POST", "/api/session/finish", {"reason": "flag"})[1]
-        self.assertTrue(result["finished"])
-        self.assertEqual(result["finish_ms"], 180000)
-        self.assertEqual(result["pit"]["completed"], 2)
-
-    def test_no_pit_stop_cannot_complete_race(self):
-        for compound in ("medium", "hard"):
-            c = self.race(compound, compound)
-            for lap in range(1, game.LAPS + 1):
-                age_session(compound, 61 * lap)
-                c.api("POST", "/api/v1/laps", {"lap": lap, "lap_ms": 60000, "pit_stops": 999})
-            self.assertEqual(c.api("POST", "/api/v1/pit/enter", {})[0], 409)
+    def test_three_lap_finish_requires_no_pit_stop(self):
+        for compound, driver in (("soft", "소프트완주"), ("medium", "미디엄완주"), ("hard", "하드완주")):
+            c = self.race(driver, compound)
+            self._laps(c, driver, [(60000, True)] * game.LAPS)
             result = c.req("POST", "/api/session/finish", {"reason": "flag"})[1]
-            self.assertFalse(result["finished"])
-            self.assertEqual(result["reason"], "pit_required")
-            self.assertEqual(result["pit"]["completed"], 0)
+            self.assertTrue(result["finished"], compound)
+            self.assertEqual(result["reason"], "flag")
+            self.assertEqual(result["finish_ms"], 180000)
+            self.assertNotIn("pit", result)
+            me = next(row for row in result["classification"] if row["me"])
+            self.assertFalse(me["dsq"])
+            self.assertNotIn("pit_stops", me)
 
-    def test_resume_preserves_laps_and_active_pit_service(self):
+    def test_resume_preserves_laps_without_pit_payload(self):
         c = self.race("再開")
-        s = age_session("再開", 61)
+        age_session("再開", 61)
         c.api("POST", "/api/v1/laps", {"lap": 1, "lap_ms": 60000})
-        visit = c.api("POST", "/api/v1/pit/enter", {})[1]["visit_id"]
-        c.api("POST", "/api/v1/pit/tyres", {"compound": "hard", "visit_id": visit})
         ready = c.req("POST", "/api/session/ready", {"starting_compound": "soft"})[1]
         self.assertTrue(ready["resumed"])
         self.assertEqual(ready["starting_compound"], "medium")
@@ -1000,17 +918,14 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(ready["lap_times"], {"1": 60000})
         self.assertEqual(ready["last_lap_ms"], 60000)
         self.assertEqual(ready["best_ms"], 60000)
-        self.assertEqual(ready["pit"]["active_visit"], visit)
-        self.assertEqual(ready["pit"]["service_compound"], "hard")
-        self.assertGreater(ready["pit"]["service_remaining_ms"], 0)
-        self.assertEqual(s.owned["tyre_hard"], 0)
+        self.assertNotIn("pit", ready)
 
     def test_rate_limit_and_body_limit(self):
         c = self.race()
         codes = [c.req("GET", "/api/v1/teams")[0] for _ in range(game.RATE_MAX + 5)]
         self.assertIn(429, codes)
         time.sleep(game.RATE_WINDOW_S + 0.1)
-        big = {"item": "tyre_soft", "qty": 1, "pad": "x" * (server.MAX_BODY + 10)}
+        big = {"item": "brake_duct", "qty": 1, "pad": "x" * (server.MAX_BODY + 10)}
         self.assertEqual(c.api("POST", "/api/v1/shop/order", big)[0], 400)
         self.assertEqual(c.req("GET", "/api/v1/teams")[0], 200)
 

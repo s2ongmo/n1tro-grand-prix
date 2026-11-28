@@ -398,7 +398,7 @@ class Handler(BaseHTTPRequestHandler):
             with s.lock:
                 now = time.monotonic()
                 if path == "/api/session/ready":
-                    out = s.ready(now, body.get("starting_compound", "medium"))
+                    out = s.ready(now)
                 elif path == "/api/session/hint":
                     out = s.hint(body.get("vuln"), body.get("level"), now)
                 elif path == "/api/session/finish":

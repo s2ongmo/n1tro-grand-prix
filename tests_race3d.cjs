@@ -12,7 +12,7 @@ function load(options = {}) {
   const context = vm.createContext({ Math: math });
   vm.runInContext(fs.readFileSync(path.join(__dirname, 'public/track3d.js'), 'utf8'), context);
   const source = fs.readFileSync(path.join(__dirname, 'public/race3d.js'), 'utf8').replace(
-    'N1.race = R;', 'N1.race = R; N1.test = {placeAt,timing,botAt,makeBot,positionBot,profile,powerW,brakeDecel,MASS,BOOST_POWER_W,DRS_SPEED_MUL,BOOST_SPEED_MUL};');
+    'N1.race = R;', 'N1.race = R; N1.test = {placeAt,timing,botAt,makeBot,positionBot,profile,powerW,brakeDecel,MASS,BOOST_POWER_W,BOOST_TRACTION_MUL,DRS_SPEED_MUL,BOOST_SPEED_MUL};');
   vm.runInContext(source, context);
   const n = context.N1;
   const ready = { laps: 3, me: { grid: 10, code: 'TEST' }, ai: [], lights_ms: 4000,
@@ -22,7 +22,7 @@ function load(options = {}) {
   return n;
 }
 function straight(compound = 'medium') {
-  const n = load({ starting_compound: compound, pit: { required: 0, completed: 0 } });
+  const n = load({ starting_compound: compound });
   const T = n.track, R = n.race;
   const segment = { ...T.segs[0], radius: Infinity, drs: false, pit: false, fx: 1, fz: 0, rx: 0, rz: 1, slope: 0 };
   T.pointAt = (s) => ({ i: 0, t: 0, x: s, z: 0, y: 0, fx: 1, fz: 0, rx: 0, rz: 1, slope: 0 });
@@ -86,98 +86,91 @@ test('tire compounds do not change engine power and have distinct braking', () =
   }
   assert.ok(results[0] < results[1] && results[1] < results[2]);
 });
-test('soft wears for one lap, medium two laps, hard lasts the race', () => {
+test('all compounds retain usable tire life across a three-lap race without pit stops', () => {
   const { track: T, race: R } = load();
   const integral = T.segs.reduce((sum, s) => sum + s.len * (1 + (Number.isFinite(s.radius) ? 30 / s.radius : 0)) / 2.6, 0);
-  const s = 100 - R.COMPOUND.soft.wear * integral;
-  const m = 100 - R.COMPOUND.medium.wear * integral * 2;
+  const s = 100 - R.COMPOUND.soft.wear * integral * 3;
+  const m = 100 - R.COMPOUND.medium.wear * integral * 3;
   const h = 100 - R.COMPOUND.hard.wear * integral * 3;
-  console.log('Stint-end tire life:', JSON.stringify({ soft1: s, medium2: m, hard3: h }));
-  assert.ok(s > 25 && s < 40 && m > 25 && m < 40 && h > 50);
+  console.log('Three-lap tire life:', JSON.stringify({ soft3: s, medium3: m, hard3: h }));
+  assert.ok(s > 25 && s < 40 && m > 50 && m < 65 && h > 75);
   const lives = ['soft', 'medium', 'hard'].map(c => { const { race: r } = straight(c); run(r, 8); return r.mem.get('tyre'); });
   assert.ok(lives[0] < lives[1] && lives[1] < lives[2]);
 });
-test('low-speed boost does not waste ERS, high-speed boost adds acceleration', () => {
-  const low = straight(); low.race.keys.boost = true; run(low.race, 4.5);
-  assert.ok(low.race.mem.get('ers') > 99.9);
-  const normal = straight(), boosted = straight();
-  for (const n of [normal, boosted]) n.race.mem.set('speed', 270);
-  boosted.race.keys.boost = true; run(normal.race, 1); run(boosted.race, 1);
-  assert.ok(boosted.race.mem.get('speed') > normal.race.mem.get('speed') + 1);
-  assert.ok(boosted.race.mem.get('ers') < 95);
-});
-test('mandatory pit triggers on soft lap1 and medium/hard lap2 even at low FPS', () => {
-  for (const compound of ['soft', 'medium', 'hard']) {
-    const n = load({ starting_compound: compound }), R = n.race;
-    R.phase = 'race'; R.crossedStart = true;
-    n.test.placeAt(n.track.segs[n.track.pit.entry].s - 10, 0); R.mem.set('speed', 150); R.step(0.5);
-    assert.equal(R.pit.state === 'in', compound === 'soft');
-    if (compound !== 'soft') {
-      n.test.placeAt(n.track.segs[n.track.pit.entry].s - 10, 0); R.mem.set('lap', 2); R.mem.set('speed', 150); R.step(0.5);
-      assert.equal(R.pit.state, 'in');
-    }
+test('boost engages and adds acceleration from launch through top speed', () => {
+  for (const speed of [0, 100, 220, 270]) {
+    const normal = straight(), boosted = straight();
+    for (const n of [normal, boosted]) n.race.mem.set('speed', speed);
+    boosted.race.keys.boost = true; run(normal.race, 0.5); run(boosted.race, 0.5);
+    assert.equal(boosted.race.boosting, true, `boost at ${speed} km/h`);
+    assert.ok(boosted.race.mem.get('speed') > normal.race.mem.get('speed') + 0.5, `acceleration at ${speed} km/h`);
+    assert.ok(boosted.race.mem.get('ers') < 90, `ERS drain at ${speed} km/h`);
   }
 });
-test('only a completed tire change counts, including a new set of same compound', () => {
-  const n = load(), R = n.race; R.phase = 'race';
-  n.test.placeAt(n.track.segs[n.track.pit.box].s, n.track.PIT_LANE); R.pit.state = 'stopped';
-  R.pitRelease('medium'); run(R, 2); assert.equal(R.completedPitStops, 0);
-  run(R, 1); assert.equal(R.completedPitStops, 1);
-  run(R, 1); assert.equal(R.completedPitStops, 1);
-  R.pit.state = 'stopped'; R.pitRelease(null); run(R, 1);
-  assert.equal(R.completedPitStops, 1);
-});
-test('pitgo handler can pause before car departs or remaining substeps advance', () => {
-  const n = load(), R = n.race; R.phase = 'race';
-  n.test.placeAt(n.track.segs[n.track.pit.box].s, n.track.PIT_LANE); R.pit.state = 'stopped';
-  const point = [R.px, R.pz];
-  R.on(type => { if (type === 'pitgo') R.paused = true; }); R.pitRelease('soft'); R.step(10);
-  assert.equal(R.completedPitStops, 1); assert.ok(R.raceTime < 3.1);
-  assert.ok(Math.hypot(R.px - point[0], R.pz - point[1]) < 0.01);
-});
-test('missing pit stops cannot emit final flag; satisfied finish keeps full progress', () => {
-  for (const completed of [0, 1]) {
-    const n = load({ pit: { required: 1, completed } }), R = n.race, T = n.track;
-    R.phase = 'race'; R.crossedStart = true; R.mem.set('lap', 3); R.mem.set('lapMs', 60000);
-    R.sectorFlags = [true, true]; R.sectorTimes = [20000, 40000];
-    n.test.placeAt(T.LEN - 0.1, 0); const before = R.myProgress(); R.mem.set('trackPos', 0.1);
-    const events = []; R.on(type => events.push(type)); n.test.timing(T.LEN - 0.1, 0.1);
-    assert.equal(events.includes('flag'), completed === 1);
-    if (completed) assert.ok(R.myProgress() > before);
-    else assert.equal(R.pit.request, true);
+test('braking, drifting and an empty battery still block boost', () => {
+  for (const setup of [
+    R => { R.keys.down = true; },
+    R => { R.keys.drift = true; },
+    R => { R.mem.set('ers', 0); },
+  ]) {
+    const { race: R } = straight(); R.mem.set('speed', 120); R.keys.boost = true; setup(R); R.step(1 / 60);
+    assert.equal(R.boosting, false);
   }
 });
-test('bot motion stays continuous and meets all scheduled pit-adjusted lap deadlines', () => {
+test('N1TRO overboost accelerates harder than standard ERS', () => {
+  const standard = straight(), n1tro = straight();
+  for (const n of [standard, n1tro]) { n.race.mem.set('speed', 100); n.race.keys.boost = true; }
+  n1tro.race.ownedN1tro = 1;
+  run(standard.race, 0.5); run(n1tro.race, 0.5);
+  assert.ok(n1tro.race.mem.get('speed') > standard.race.mem.get('speed') + 0.5);
+});
+test('drift keeps speed and produces controllable lateral slip at 120 km/h', () => {
+  const { race: R } = straight(); R.mem.set('speed', 120); R.keys.right = true; R.keys.drift = true;
+  run(R, 0.5);
+  assert.ok(R.mem.get('speed') > 115);
+  assert.ok(Math.abs(R.vR) > 3);
+});
+test('race state exposes no pit API and ignores obsolete pit response fields', () => {
+  const { race: R } = load({ pit: { required: 2, completed: 1, active_visit: 'obsolete' } });
+  assert.equal(R.pit, undefined);
+  assert.equal(R.requiredPitStops, undefined);
+  assert.equal(R.completedPitStops, undefined);
+  assert.equal(R.pitEnter, undefined);
+  assert.equal(R.pitRelease, undefined);
+  assert.equal(R.pitStatus, undefined);
+});
+test('third valid lap emits the final flag without a pit gate', () => {
+  const n = load(), R = n.race, T = n.track;
+  R.phase = 'race'; R.crossedStart = true; R.mem.set('lap', 3); R.mem.set('lapMs', 60000);
+  R.sectorFlags = [true, true]; R.sectorTimes = [20000, 40000];
+  n.test.placeAt(T.LEN - 0.1, 0); const before = R.myProgress(); R.mem.set('trackPos', 0.1);
+  const events = []; R.on(type => events.push(type)); n.test.timing(T.LEN - 0.1, 0.1);
+  assert.equal(events.includes('flag'), true);
+  assert.ok(R.myProgress() > before);
+});
+test('bot motion stays continuous and meets all scheduled lap deadlines without stopping', () => {
   const n = load(), T = n.track;
-  const b = n.test.makeBot({ grid: 1, laps: [76000, 55000, 54000], pit_lap: 1, pit_loss_ms: 21000 });
+  const b = n.test.makeBot({ grid: 1, laps: [76000, 55000, 54000], starting_compound: 'medium' });
   for (const node of b.motion.slice(1, -1)) {
     const left = n.test.botAt(b, node.t - 1e-5), right = n.test.botAt(b, node.t + 1e-5);
     assert.ok(Math.abs(left.p - right.p) < 0.01);
     assert.ok(Math.abs(left.v - right.v) < 0.05);
   }
   for (const [seconds, lap] of [[76, 1], [131, 2], [185, 3]]) assert.ok(Math.abs(n.test.botAt(b, seconds).p - lap * T.LEN) < 0.01);
-  const dwell = b.motion.findIndex((x, i) => i && x.p === b.motion[i - 1].p);
-  assert.ok(dwell > 0);
-  const stopped = n.test.botAt(b, (b.motion[dwell].t + b.motion[dwell - 1].t) / 2);
-  assert.ok(stopped.v < 1e-6);
+  assert.equal(b.motion.some((x, i) => i && x.p === b.motion[i - 1].p), false);
 });
-test('resume restores lap, active pit visit and only remaining crew time', () => {
+test('resume restores lap and elapsed time while ignoring obsolete pit state', () => {
   const n = load({ resumed: true, lights_ms: 0, completed_laps: 1, lap_times: { 1: 60000 }, current_lap_ms: 35000,
     last_lap_ms: 60000, best_ms: 60000, elapsed_ms: 95000,
     pit: { required: 1, completed: 0, active_visit: 'fixture', compound: 'medium', service_compound: 'soft', service_remaining_ms: 500 } });
-  const R = n.race; assert.equal(R.phase, 'race'); assert.equal(R.mem.get('lap'), 2); assert.equal(R.pit.state, 'stopped');
-  R.pitRelease('soft', { resumed: true, remainingMs: 500 }); R.step(0.6);
-  assert.equal(R.completedPitStops, 1);
-});
-test('resume keeps current compound while original soft requirement remains two', () => {
-  const { race: R } = load({ resumed: true, lights_ms: 0, starting_compound: 'soft',
-    pit: { required: 2, completed: 1, active_visit: null, compound: 'hard' } });
-  assert.equal(R.startingCompound, 'soft'); assert.equal(R.compound, 'hard');
-  assert.equal(R.requiredPitStops, 2); assert.equal(R.completedPitStops, 1);
+  const R = n.race;
+  assert.equal(R.phase, 'race'); assert.equal(R.mem.get('lap'), 2);
+  assert.equal(R.mem.get('lapMs'), 35000); assert.equal(R.raceTime, 95);
+  assert.equal(R.compound, 'medium'); assert.equal(R.pit, undefined);
 });
 test('reload during red lights waits only the server remaining countdown without an early start', () => {
   const { race: R } = load({ resumed: true, lights_ms: 1500, elapsed_ms: 0,
-    completed_laps: 0, current_lap_ms: 0, lap_times: {}, pit: { required: 1, completed: 0 } });
+    completed_laps: 0, current_lap_ms: 0, lap_times: {} });
   R.keys.up = true;
   assert.equal(R.phase, 'lights'); assert.equal(R.lapTampered, false); assert.equal(R.crossedStart, false);
   R.step(1); assert.equal(R.phase, 'lights'); assert.equal(R.raceTime, 0); assert.equal(R.mem.get('speed'), 0);
@@ -186,33 +179,16 @@ test('reload during red lights waits only the server remaining countdown without
 });
 test('stationary non-pit resume keeps restored lap elapsed when bots pass the finish line', () => {
   const ai = Array.from({ length: 9 }, (_, i) => ({ grid: i + 1, team: i + 20, car: i + 30,
-    starting_compound: 'medium', pit_lap: (i + 1) % 2 + 1, pit_loss_ms: 21000,
+    starting_compound: 'medium',
     laps: (i + 1) % 2 ? [55000, 76000, 55000] : [76000, 55000, 55000] }));
   const { race: R } = load({ resumed: true, lights_ms: 0, ai, elapsed_ms: 108000,
-    current_lap_ms: 108000, completed_laps: 0, lap_times: {}, pit: { required: 1, completed: 0 } });
+    current_lap_ms: 108000, completed_laps: 0, lap_times: {} });
   const invalid = []; R.on(type => { if (type === 'invalid') invalid.push(type); });
   assert.ok(R.mem.get('trackPos') >= 8);
   run(R, 60);
   assert.equal(invalid.length, 0);
   assert.ok(R.mem.get('lapMs') >= 167900);
   assert.equal(R.mem.get('lap'), 1);
-});
-test('full forced-pit route completes both soft tire services without missing low-FPS entry', () => {
-  const n = load({ starting_compound: 'soft' }), R = n.race, T = n.track;
-  R.phase = 'race'; R.crossedStart = true; R.keys.up = true;
-  const events = [];
-  R.on(type => { if (type.startsWith('pit')) events.push(type); if (type === 'pitstop') R.pitRelease('soft'); });
-  const durations = [];
-  for (let lap = 1; lap <= 2; lap++) {
-    n.test.placeAt(T.segs[T.pit.entry].s - 10, 0); R.mem.set('speed', 250); R.mem.set('lap', lap);
-    const start = R.raceTime, doneBefore = events.filter(x => x === 'pitdone').length;
-    for (let frames = 0; frames < 300 && events.filter(x => x === 'pitdone').length === doneBefore; frames++) R.step(0.2);
-    assert.equal(events.filter(x => x === 'pitdone').length, doneBefore + 1);
-    assert.equal(R.completedPitStops, lap);
-    durations.push(R.raceTime - start);
-  }
-  assert.equal(R.pitStatus().satisfied, true);
-  console.log('Forced soft pit routes seconds:', JSON.stringify(durations));
 });
 test('natural-wear sprint remains fastest on soft for a one-circuit straight stint', () => {
   const distance = load().track.LEN;
@@ -237,12 +213,13 @@ test('natural-wear 60-second reference distinguishes sprint pace from stint endu
   console.log('Natural-wear medium60s distance:', JSON.stringify({ distance_m: distance, results }));
   assert.ok(results.soft.tire_life < results.medium.tire_life && results.medium.tire_life < results.hard.tire_life);
 });
-test('bots fit a new medium set by default, matching the backend schedule', () => {
+test('bots stay on the racing line without pit state', () => {
   const n = load(), T = n.track;
-  const b = n.test.makeBot({ grid: 1, laps: [76000, 55000, 54000], pit_lap: 1,
-    starting_compound: 'medium', pit_loss_ms: 21000 });
-  b.progress = T.segs[T.pit.box].s + 2; n.test.positionBot(b, 1 / 60);
+  const b = n.test.makeBot({ grid: 1, laps: [76000, 55000, 54000], starting_compound: 'medium' });
+  b.progress = T.LEN + 100; n.test.positionBot(b, 1 / 60);
   assert.equal(b.compound, 'medium');
+  assert.equal(b.pitState, undefined);
+  assert.ok(Math.abs(b.lat) < T.W);
 });
 test('all legal wing and tire combinations retain margin above the clean-lap floor', () => {
   const n = load(), R = n.race, T = n.track, I = n.test, N = T.N;
@@ -265,7 +242,7 @@ test('all legal wing and tire combinations retain margin above the clean-lap flo
       }
       for (let i = 0; i < N; i++) {
         const prev = (i + N - 1) % N, speed = v[prev];
-        const accel = Math.max(0, Math.min(power / (I.MASS * Math.max(speed, 6)), mu * 13 + 2)
+        const accel = Math.max(0, Math.min(power / (I.MASS * Math.max(speed, 6)), (mu * 13 + 2) * I.BOOST_TRACTION_MUL)
           - power / (I.MASS * top ** 3) * speed ** 2 - 0.25);
         v[i] = Math.min(v[i], Math.sqrt(speed ** 2 + 2 * accel * T.segs[prev].len));
       }

@@ -561,15 +561,6 @@
     m.wheel(0, 0, 0, 0.36, 0.17, hex('#151515'), hex('#202020'), stripe, hex('#3a3d42'));
     return m.upload();
   }
-  function buildCrew() {
-    const m = new Mesh(false);
-    m.box(-0.1, 0.42, 0, 0.14, 0.84, 0.22, hex('#141414'));
-    m.box(0.1, 0.42, 0, 0.14, 0.84, 0.22, hex('#141414'));
-    m.box(0, 1.15, 0, 0.5, 0.65, 0.3, hex('#fd5b0b'));
-    m.box(0, 1.62, 0, 0.27, 0.27, 0.28, hex('#f2f2f2'));
-    m.box(0, 1.62, 0.13, 0.22, 0.08, 0.04, hex('#141414'));
-    return m.upload();
-  }
   function buildUnitBox() {
     const m = new Mesh(false);
     m.box(0, 0, 0, 1, 1, 1, [1, 1, 1]);
@@ -626,7 +617,6 @@
     V.skyVao = sky;
     fxInit();
     for (const c of ['soft', 'medium', 'hard']) S.wheels[c] = buildWheel(c);
-    S.crew = buildCrew();
     S.unit = buildUnitBox();
     S.shadow = buildShadow();
     V.setTeams([]);
@@ -856,34 +846,6 @@
     }
     p = useLit();
     for (const c of cars) drawCar(c, p, !!c.player, view);
-    // 레인 라이트와 피트 크루
-    if (!opts.attract) {
-      const M = carMatrix(tmpA, view.px, view.py, view.pz, view.th, view.pitch || 0);
-      const blink = view.pit && Math.floor(S.t * 6) % 2 === 0;
-      if (blink) {
-        frameMat(tmpB, [0.16, 0, 0], [0, 0.09, 0], [0, 0, 0.05], [0, 0.32, -2.4]);
-        mul(tmpC, M, tmpB);
-        const lp = useLit([0.3, 0.02, 0.02, 1], [1, 0.1, 0.06]);
-        draw(S.unit, lp, tmpC);
-      }
-      if (view.crew !== null && view.crew !== undefined) {
-        const lp = useLit();
-        const pr = view.crew;
-        const spots = [[1.6, 1.75], [-1.6, 1.75], [1.6, -1.85], [-1.6, -1.85], [2.3, 1.0], [-2.3, 1.0], [2.3, -2.6], [-2.3, -2.6], [0, 3.6]];
-        spots.forEach(([cx, cz], n) => {
-          const busy = pr > 0.1 && pr < 0.9 && n < 4;
-          const jitter = busy ? Math.sin(S.t * 20 + n) * 0.06 : 0;
-          frameMat(tmpB, [1, 0, 0], [0, 1, 0], [0, 0, 1], [cx + jitter, 0, cz]);
-          mul(tmpC, M, tmpB);
-          draw(S.crew, lp, tmpC);
-        });
-        // 신호등 (빨강 → 초록)
-        frameMat(tmpB, [0.3, 0, 0], [0, 0.3, 0], [0, 0, 0.3], [0, 2.2, 3.4]);
-        mul(tmpC, M, tmpB);
-        const lp2 = useLit([0.1, 0.1, 0.1, 1], pr >= 0.92 ? [0.1, 1, 0.3] : [1, 0.1, 0.08]);
-        draw(S.unit, lp2, tmpC);
-      }
-    }
 
     // 효과: 스키드 마크, 연기, 먼지, 불꽃, 부스트 화염
     fx.count = 0;
